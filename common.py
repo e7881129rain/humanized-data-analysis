@@ -18,6 +18,7 @@ common.py — 三件式資料分析工具共用模組（各 Part 共同引用）
 """
 
 import json
+import hashlib
 import re
 from datetime import datetime
 from pathlib import Path
@@ -549,13 +550,17 @@ _WINDOWS_RESERVED_NAMES = {
 
 def safe_path_component(value, fallback="dataset"):
     """將資料集名稱轉成可用於 Windows、macOS 與 Linux 的單一路徑元件。"""
-    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(value))
+    original = str(value)
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", original)
     text = text.rstrip(" .")[:120].rstrip(" .")
     if not text:
-        return fallback
+        text = fallback
     reserved_base = text.split(".", 1)[0].upper()
     if reserved_base in _WINDOWS_RESERVED_NAMES:
         text = f"_{text}"
+    if text != original:
+        suffix = "_" + hashlib.sha256(original.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+        text = text[:120 - len(suffix)].rstrip(" .") + suffix
     return text
 
 
