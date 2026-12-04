@@ -29,6 +29,7 @@ from pathlib import Path
 from datetime import datetime
 import glob
 import json
+import sys
 import unicodedata
 import warnings
 
@@ -1375,9 +1376,17 @@ def main():
             if MODEL_CATALOG[setup["task_type"]][name]["available"]():
                 runnable.append(name)
             else:
-                report.write(f"\n提示：{name} 無法使用（{_unavailable_reason(name)}），本次跳過。"
-                             "（安裝指令：python -m pip install xgboost lightgbm；"
-                             "Mac 若 XGBoost 載入失敗，可執行 brew install libomp）")
+                optional_requirements = Path(__file__).resolve().parent / "requirements-optional-models.txt"
+                install_command = (f'"{sys.executable}" -m pip install -r '
+                                   f'"{optional_requirements}"')
+                platform_hint = (
+                    "；macOS 若錯誤提到 libomp／OpenMP，請先執行 brew install libomp"
+                    if sys.platform == "darwin" else ""
+                )
+                report.write(
+                    f"\n提示：{name} 無法使用（{_unavailable_reason(name)}），本次跳過。"
+                    f"（安裝指令：{install_command}{platform_hint}）"
+                )
         setup["models"] = runnable
         if not runnable:
             report.write("沒有可執行的模型，程式結束。")
