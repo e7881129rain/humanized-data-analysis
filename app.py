@@ -672,7 +672,8 @@ use_cleaned = (st.session_state.get("use_cleaned", False) and cleaned_df is not 
 raw_df = cleaned_df if use_cleaned else uploaded_df
 if raw_df is not None:
     with st.sidebar:
-        source_text = "清洗後資料" if use_cleaned else "原始檔"
+        source_text = (f"清洗後資料（{uploaded.name}）" if use_cleaned
+                       else f"原始檔（{uploaded.name}）")
         st.info(f"目前資料來源：{source_text}\n\n列數 {len(raw_df):,}；欄數 {raw_df.shape[1]:,}")
 
 
@@ -1210,13 +1211,25 @@ elif page.startswith("Part 1"):
         if p1 is None or p1["file"] != uploaded.name:
             p1 = {"file": uploaded.name, "items": {}}
             st.session_state["p1"] = p1
-        sources = {"原始檔": uploaded_df}
+        original_label = f"原始檔（{uploaded.name}）"
+        sources = {original_label: uploaded_df}
         if cleaned_df is not None and st.session_state.get("cleaned_source") == uploaded.name:
-            sources["Part_a 清洗後"] = cleaned_df
+            sources[f"Part_a 清洗後（{uploaded.name}）"] = cleaned_df
         partb = st.session_state.get("partb")
         if partb is not None:
-            sources["Part_b 訓練集（標準化後）"] = partb["train"]
+            sources[f"Part_b 訓練集（標準化後，{uploaded.name}）"] = partb["train"]
+        old_source_labels = {
+            "原始檔": original_label,
+            "Part_a 清洗後": f"Part_a 清洗後（{uploaded.name}）",
+            "Part_b 訓練集（標準化後）": f"Part_b 訓練集（標準化後，{uploaded.name}）",
+        }
+        for old_label, new_label in old_source_labels.items():
+            if old_label in p1["items"] and new_label not in p1["items"]:
+                p1["items"][new_label] = p1["items"].pop(old_label)
+        if st.session_state.get("p1_source") not in sources:
+            st.session_state.pop("p1_source", None)
         choice = st.selectbox("要診斷哪一份資料", list(sources.keys()), key="p1_source")
+        st.caption(f"來源檔完整名稱：{uploaded.name}")
         df_sel = sources[choice]
         left, right = st.columns([3, 2])
         with right:
