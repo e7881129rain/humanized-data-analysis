@@ -171,13 +171,6 @@ MODEL_CATALOG = {
 def interactive_setup(df, preset_target=None):
     """互動選擇 Target、Task Type、ID 欄位與疑似 Leakage 欄位；preset_target 有值時沿用不再問。"""
     columns = list(df.columns)
-
-    if preset_target is not None:
-        target = preset_target
-        print(f"Target 沿用共用設定：{target}")
-    else:
-        target = ask_choice("請選擇預測目標 Target（Y）欄位：", columns)
-
     task_options = [
         "分類（classification）",
         "迴歸（regression）",
@@ -191,7 +184,16 @@ def interactive_setup(df, preset_target=None):
     }
     task_type = task_map[task_choice]
 
-    feature_pool = [c for c in columns if c != target]
+    if task_type == "clustering":
+        target = None
+        print("分群不需要 Target；未排除的欄位都會作為分群特徵。")
+    elif preset_target is not None:
+        target = preset_target
+        print(f"Target 沿用共用設定：{target}")
+    else:
+        target = ask_choice("請選擇預測目標 Target（Y）欄位：", columns)
+
+    feature_pool = [c for c in columns if c != target] if target is not None else columns
     id_cols = ask_multi_choice("請選擇 ID 欄位（可多選，這些欄位不作為特徵）：", feature_pool)
 
     remaining = [c for c in feature_pool if c not in id_cols]
@@ -216,18 +218,21 @@ def check_setup_validity(setup, report):
     """檢查互動選擇的合法性，回傳是否可繼續。"""
     section(report, "【0. 使用者設定確認】")
 
+    target_label = setup.get("target")
+    if target_label is None:
+        target_label = "無（分群）"
     rows = [
-        ["Target 欄位", setup["target"]],
+        ["Target 欄位", target_label],
         ["Task Type", setup["task_type"]],
         ["ID 欄位", ", ".join(setup["id_cols"]) if setup["id_cols"] else "無"],
         ["疑似 Leakage 欄位", ", ".join(setup["leakage_cols"]) if setup["leakage_cols"] else "無"],
     ]
     report.write(format_table(["項目", "內容"], rows, ["left", "left"]))
 
-    if setup["target"] in setup["id_cols"]:
+    if setup.get("target") is not None and setup["target"] in setup["id_cols"]:
         report.write("錯誤：Target 不可同時設為 ID 欄位。")
         return False
-    if setup["target"] in setup["leakage_cols"]:
+    if setup.get("target") is not None and setup["target"] in setup["leakage_cols"]:
         report.write("錯誤：Target 不可同時設為 Leakage 欄位。")
         return False
     overlap = set(setup["id_cols"]) & set(setup["leakage_cols"])
@@ -311,7 +316,9 @@ def check_target(df, setup, report):
 
 def build_feature_frame(df, setup):
     """排除 ID、Leakage 與 Target 後，取得特徵欄位。"""
-    excluded = set([setup["target"]] + setup["id_cols"] + setup["leakage_cols"])
+    excluded = set(setup.get("id_cols", [])) | set(setup.get("leakage_cols", []))
+    if setup.get("target") is not None:
+        excluded.add(setup["target"])
     feature_cols = [c for c in df.columns if c not in excluded]
     return feature_cols
 

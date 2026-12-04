@@ -582,11 +582,12 @@ def output_dir(stem, step):
 # ============================================================
 
 def saved_setup(state, columns):
-    """回傳狀態檔中可沿用的 setup；Target 或 ID／Leakage 欄位不在目前資料中時回傳 None。"""
+    """回傳狀態檔中可沿用的 setup；任務或 ID／Leakage 欄位不相容時回傳 None。"""
     setup = state.get("setup")
-    if not isinstance(setup, dict) or not setup.get("target"):
+    if not isinstance(setup, dict):
         return None
-    if setup["target"] not in columns:
+    no_target_clustering = setup.get("task_type") == "clustering" and setup.get("target") is None
+    if not no_target_clustering and setup.get("target") not in columns:
         return None
     used = list(setup.get("id_cols", [])) + list(setup.get("leakage_cols", []))
     if not all(c in columns for c in used):
@@ -610,9 +611,12 @@ def ask_reuse_setup(setup):
     ids = "、".join(setup.get("id_cols", [])) or "無"
     leak = "、".join(setup.get("leakage_cols", [])) or "無"
     task = setup.get("task_type") or "未設定"
+    target = setup.get("target")
+    if target is None:
+        target = "無（分群）"
     answer = ask_choice(
         f"偵測到已儲存的設定（來源：{setup.get('set_by')}）\n"
-        f"  Target：{setup['target']}｜任務：{task}｜ID：{ids}｜Leakage：{leak}\n"
+        f"  Target：{target}｜任務：{task}｜ID：{ids}｜Leakage：{leak}\n"
         "是否沿用？",
         ["沿用既有設定（推薦）", "重新設定"])
     return answer.startswith("沿用")

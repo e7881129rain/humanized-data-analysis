@@ -79,7 +79,7 @@ FLOW_GUIDE = """
 8. **Part 5 決策樹**（可選）：產出可解讀的規則，適合管理決策。
 
 **共通注意事項**
-- Target 欄位只能在一個步驟選定，之後步驟會沿用（同一個工作階段內）。
+- 分類與迴歸會沿用共用 Target；分群不需要 Target，未排除的欄位都會作為特徵。
 - 測試集只用來做最後評估，**不可用來挑選參數或模型**；否則結果會偏樂觀。
 - 偵測到的異常只是提示，不等於資料一定有錯，請結合欄位意義判斷。
 """
@@ -538,13 +538,7 @@ def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
     """共用設定（Target、任務、ID、Leakage）：選一次，之後步驟沿用。"""
     saved = st.session_state["setup"]
     cols = list(df.columns)
-    if "shared_target" not in st.session_state:
-        st.session_state["shared_target"] = (
-            saved.get("target") if saved.get("target") in cols else cols[0]
-        )
-    target = st.selectbox("Target（Y）欄位", cols, key="shared_target")
-    warn_target_mismatch(target)
-    setup = {"target": target}
+    setup = {}
     task_key = None
     if need_task:
         choices = task_options or SUPERVISED_TASKS
@@ -557,6 +551,17 @@ def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
         setup["task_type"] = choices[st.radio(
             "任務類型", labels, index=labels.index(current), horizontal=True, key=task_key,
         )]
+    if setup.get("task_type") == "clustering":
+        target = None
+        st.info("分群不需要 Target；未排除的欄位都會作為分群特徵。")
+    else:
+        if "shared_target" not in st.session_state or st.session_state["shared_target"] not in cols:
+            st.session_state["shared_target"] = (
+                saved.get("target") if saved.get("target") in cols else cols[0]
+            )
+        target = st.selectbox("Target（Y）欄位", cols, key="shared_target")
+        warn_target_mismatch(target)
+    setup["target"] = target
     feature_pool = [c for c in cols if c != target]
     if need_id:
         if "shared_id_cols" not in st.session_state:
@@ -1311,14 +1316,9 @@ elif page.startswith("Part 3"):
         clustering_params = None
         cluster_setup_error = False
         if task == "clustering":
-            st.caption("Target 僅供 ARI／NMI 外部參考，不會作為分群特徵。")
-            if (setup["target"] in raw_df.columns
-                    and not (pd.api.types.is_object_dtype(raw_df[setup["target"]])
-                             or isinstance(raw_df[setup["target"]].dtype, pd.CategoricalDtype)
-                             or pd.api.types.is_bool_dtype(raw_df[setup["target"]]))):
-                st.warning("分群的 Target 欄位需為類別型，僅用於 ARI／NMI 外部驗證。")
-                cluster_setup_error = True
-            usable_cluster_features = [c for c in raw_df.columns if c != setup["target"]
+            st.caption("分群不需要 Target；本次只使用 Silhouette 內部指標，不計算 ARI／NMI。")
+            usable_cluster_features = [c for c in raw_df.columns
+                                       if c != setup.get("target")
                                        and c not in setup.get("id_cols", [])
                                        and c not in setup.get("leakage_cols", [])]
             if not usable_cluster_features:

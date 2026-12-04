@@ -500,18 +500,24 @@ def interactive_setup(df, preset=None, part_b_choices=None):
         }[task_choice]
 
     if task_type == "clustering":
-        cat_candidates = get_categorical_target_candidates(df)
-        if not cat_candidates:
-            raise ValueError("資料中沒有適合作為外部驗證標籤的類別欄位，無法進行分群比較。")
-        labels = [
-            f"{c}（整數欄位，請確認是否為類別）"
-            if pd.api.types.is_integer_dtype(df[c].dropna()) else c
-            for c in cat_candidates
-        ]
-        chosen_label = ask_choice(
-            "請選擇類別型 Target 欄位（僅用於外部驗證 ARI / NMI，需為類別標籤）：",
-            labels)
-        target = cat_candidates[labels.index(chosen_label)]
+        if "target" in preset and preset["target"] is None:
+            target = None
+            print("沿用共用設定：分群不使用 Target。")
+        else:
+            cat_candidates = get_categorical_target_candidates(df)
+            labels = [
+                f"{c}（整數欄位，請確認是否為類別）"
+                if pd.api.types.is_integer_dtype(df[c].dropna()) else c
+                for c in cat_candidates
+            ]
+            no_label = "不使用外部標籤（只計算 Silhouette）"
+            chosen_label = ask_choice(
+                "選擇外部驗證標籤（可略過；不會作為分群特徵）：",
+                labels + [no_label])
+            target = (
+                None if chosen_label == no_label
+                else cat_candidates[labels.index(chosen_label)]
+            )
     else:
         if preset.get("target") in columns:
             target = preset["target"]
@@ -575,7 +581,9 @@ def interactive_setup(df, preset=None, part_b_choices=None):
 # ============================================================
 
 def build_feature_frame(df, setup, report=None):
-    excluded = set([setup["target"]] + setup["id_cols"] + setup["leakage_cols"])
+    excluded = set(setup.get("id_cols", [])) | set(setup.get("leakage_cols", []))
+    if setup.get("target") is not None:
+        excluded.add(setup["target"])
     if setup["time_col"]:
         excluded.add(setup["time_col"])
     feature_cols = [c for c in df.columns if c not in excluded]
@@ -838,8 +846,9 @@ def evaluate_clustering(model, X_all, y_true):
             out["Silhouette"] = silhouette_score(X_all[mask], labels[mask])
         except Exception:
             pass
-    out["ARI (external)"] = adjusted_rand_score(y_true, labels)
-    out["NMI (external)"] = normalized_mutual_info_score(y_true, labels)
+    if y_true is not None:
+        out["ARI (external)"] = adjusted_rand_score(y_true, labels)
+        out["NMI (external)"] = normalized_mutual_info_score(y_true, labels)
     return out
 
 
@@ -861,7 +870,7 @@ def run_cv(setup, df, X, numeric_cols, cat_cols, y, model_name, skipped_counter)
 
     if task == "clustering":
         X_proc = clone(preprocessor).fit_transform(X)
-        return [evaluate_clustering(info["build"](), X_proc, np.asarray(y))]
+        return [evaluate_clustering(info["build"](), X_proc, y)]
 
     if setup["split_type"] == "time":
         order = get_time_order(df, setup)
@@ -1148,9 +1157,12 @@ def write_setup_summary(df, setup, report):
         split_text = f"隨機切分（{folds} 折交叉驗證）"
     else:
         split_text = f"時間切分（{setup['time_col']}）"
+    target_label = setup.get("target")
+    if target_label is None:
+        target_label = "無（分群）"
     rows = [
         ["任務類型", setup["task_type"]],
-        ["Target 欄位", setup["target"]],
+        ["Target 欄位", target_label],
         ["ID 欄位", ", ".join(setup["id_cols"]) or "無"],
         ["Leakage 欄位", ", ".join(setup["leakage_cols"]) or "無"],
         ["比較模型", ", ".join(setup["models"])],
@@ -1160,10 +1172,16 @@ def write_setup_summary(df, setup, report):
     ]
     report.write(format_table(["項目", "內容"], rows, ["left", "left"]))
     if setup["task_type"] == "clustering":
-        report.write(
-            "說明：分群任務的 Target 不作為輸入特徵，僅為類別標籤，用於外部驗證。"
-            "Silhouette 為內部指標；ARI 與 NMI 為外部驗證，需已知分群標籤，教材未提及，僅供參考。"
-        )
+        if setup.get("target") is None:
+            report.write(
+                "說明：分群不使用 Target；僅計算 Silhouette 內部指標，"
+                "無外部標籤可計算 ARI／NMI。"
+            )
+        else:
+            report.write(
+                "說明：分群任務的 Target 不作為輸入特徵，僅為類別標籤，用於外部驗證。"
+                "Silhouette 為內部指標；ARI 與 NMI 為外部驗證，需已知分群標籤，教材未提及，僅供參考。"
+            )
     if setup["task_type"] == "regression":
         report.write(
             "通過率說明：誤差百分比 = |實際值 − 估計值| ÷ |實際值|；"
@@ -1236,7 +1254,7 @@ def run_model_comparison(df, setup, output_dir, report, df_test=None):
             return {"ok": False, "message": ""}
 
     X, numeric_cols, cat_cols = build_feature_frame(df, setup, report)
-    y = df[setup["target"]]
+    y = df[setup["target"]] if setup.get("target") in df.columns else None
 
     if setup["task_type"] != "clustering":
         valid_mask = y.notna().values
@@ -1245,7 +1263,8 @@ def run_model_comparison(df, setup, output_dir, report, df_test=None):
         df_used = df.loc[valid_mask].reset_index(drop=True)
     else:
         df_used = df
-        y = y.fillna("__missing__").astype(str).reset_index(drop=True)
+        if y is not None:
+            y = y.fillna("__missing__").astype(str).reset_index(drop=True)
 
     results = {}
     skipped_counter = {}
