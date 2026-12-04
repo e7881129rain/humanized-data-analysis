@@ -1049,7 +1049,7 @@ def run_part_b(df, choices, out_dir, report, replay=False, saved=None, source_na
     report_path = out_dir / LOG_FILENAME
     if source_name:
         choices = {**choices, "source_file": source_name}
-    stem = Path(source_name).stem if source_name else "data"
+    stem = dataset_stem(source_name) if source_name else "data"
 
     train_out, test_out, fitted, log_rows, cat_info, n_tr, n_te = standardize(df, choices, report)
 

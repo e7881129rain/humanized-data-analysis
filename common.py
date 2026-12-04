@@ -540,13 +540,32 @@ def ask_use_cleaned(cleaned_path):
     return answer == "是"
 
 
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def safe_path_component(value, fallback="dataset"):
+    """將資料集名稱轉成可用於 Windows、macOS 與 Linux 的單一路徑元件。"""
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(value))
+    text = text.rstrip(" .")[:120].rstrip(" .")
+    if not text:
+        return fallback
+    reserved_base = text.split(".", 1)[0].upper()
+    if reserved_base in _WINDOWS_RESERVED_NAMES:
+        text = f"_{text}"
+    return text
+
+
 def dataset_stem(path):
-    return Path(path).stem
+    return safe_path_component(Path(path).stem)
 
 
 def output_dir(stem, step):
     """每個資料集一個資料夾：outputs/<資料名>/<步驟>/（自動建立）。"""
-    path = Path(OUTPUT_ROOT) / stem / step
+    path = Path(OUTPUT_ROOT) / safe_path_component(stem) / safe_path_component(step, "step")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
