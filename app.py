@@ -1,0 +1,1564 @@
+"""
+資料分析工具（Streamlit 介面）
+執行方式：streamlit run app.py   或雙擊 start_analysis.bat
+需與 core.py、common.py 及各 part_*.py 放同一資料夾。
+
+"""
+
+import json
+import hashlib
+import html
+import io
+import os
+import threading
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+import streamlit.components.v1 as components
+
+import pandas as pd
+import streamlit as st
+import joblib
+
+import core
+import part_a
+import part_3
+import part_b
+import hints
+from model_params_part3 import PARAM_SCHEMA_PART3, PARAM_SCHEMA_PART5
+from model_params_classification import PARAM_SCHEMA_CLASSIFICATION
+from model_params_regression import PARAM_SCHEMA_REGRESSION
+import part_4_classification
+import part_4_regression
+import progress
+from common import load_data  # noqa: F401  (保留，供之後擴充)
+
+st.set_page_config(page_title="資料分析工具", layout="wide")
+
+PAGE_HINTS = {
+    "首頁：流程與注意事項": "從這裡看整體流程與注意事項。",
+    "Part 1 資料品質診斷": "先診斷資料品質，右側列出建議。不修改資料。",
+    "Part_a 資料清洗": "依 Part 1 的提醒逐題清洗，完成後可選擇後續是否改用清洗後資料。",
+    "Part_b 切分與標準化": "設定切分與轉換縮放，產生訓練檔與測試檔給 Part 3、4 使用。",
+    "Part 2 ML 準備度檢查": "檢查資料是否適合機器學習（可選）。",
+    "Part 3 模型比較": "比較多個模型，建議使用 Part_b 的切分。",
+    "Part 4 正式訓練": "用 Part_b 輸出的檔案正式訓練模型。",
+    "Part 5 決策樹": "產出可解讀的決策規則（可選）。",
+    "歷史報告庫": "從 outputs 資料夾選取並檢視先前保存的分析報告。",
+    "新資料預測": "選擇已訓練模型，上傳新資料並保存預測結果。",
+}
+
+
+FONT_SCALES = {"標準": 1.0, "大": 1.2, "特大": 1.4}
+
+TRANSFORM_CHOICES = {"不轉換": "none", "取自然對數 ln": "log",
+                     "取平方根": "sqrt", "取倒數 1/x": "reciprocal"}
+SCALE_CHOICES = {"不縮放（樹模型）": "none", "Z 分數（線性、SVM、K-Means）": "zscore",
+                 "最小-最大 0 到 1（神經網路）": "minmax",
+                 "最小-最大 0.1 到 0.9": "minmax_0.1_0.9",
+                 "最小-最大 0.2 到 0.8": "minmax_0.2_0.8",
+                 "X ÷ 訓練集最大值": "divmax"}
+SPLIT_CHOICES = {"8:2（測試集 20%）": 0.2, "7:3（測試集 30%）": 0.3}
+TASKS = {"分類（classification）": "classification", "迴歸（regression）": "regression",
+         "分群（clustering）": "clustering"}
+SUPERVISED_TASKS = {k: v for k, v in TASKS.items() if v != "clustering"}
+SUPPORTED_DATA_EXTENSIONS = ["csv", "xlsx", "xls", "json", "parquet"]
+
+FLOW_GUIDE = """
+**建議流程（由上到下）**
+
+1. **Part 1 資料品質診斷**：先看資料結構、缺失、離群值、相關性（不修改資料）。
+2. **Part_a 資料清洗**：逐題決定清理方式（每題附偵測依據）。清洗完成後，可選擇後續步驟是否改用清洗後的資料。
+3. **Part 2 ML 準備度檢查**（可選）：判斷目前資料適合哪些模型方向。
+4. **Part_b 切分與標準化**：產生訓練檔與測試檔。**之後的 Part 3、4 建議都用這份切分**，結果才能比較。
+5. **Part 3 模型比較**：比較多個模型的訓練與測試表現。
+6. **Part 4 正式訓練**：選定模型後，正式訓練並輸出測試結果。
+7. **新資料預測**（可選）：選擇已訓練模型，對新資料產生預測。
+8. **Part 5 決策樹**（可選）：產出可解讀的規則，適合管理決策。
+
+**共通注意事項**
+- Target 欄位只能在一個步驟選定，之後步驟會沿用（同一個工作階段內）。
+- 測試集只用來做最後評估，**不可用來挑選參數或模型**；否則結果會偏樂觀。
+- 偵測到的異常只是提示，不等於資料一定有錯，請結合欄位意義判斷。
+"""
+
+PAGES = [
+    "首頁：流程與注意事項",
+    "Part 1 資料品質診斷",
+    "Part_a 資料清洗",
+    "Part 2 ML 準備度檢查",
+    "Part_b 切分與標準化",
+    "Part 3 模型比較",
+    "Part 4 正式訓練",
+    "Part 5 決策樹",
+    "歷史報告庫",
+    "新資料預測",
+]
+
+HISTORY_PAGE = "歷史報告庫"
+OUTPUTS_ROOT = Path(__file__).resolve().parent / "outputs"
+
+
+def workspace_state_file(workspace_id):
+    return OUTPUTS_ROOT / "web" / str(workspace_id) / "workspace_state.json"
+
+
+def dataset_workspace_id(filename, fingerprint):
+    stem = "".join(c if c.isalnum() or c in "._-" else "_"
+                   for c in Path(filename).stem).strip("._")[:80] or "dataset"
+    return f"{stem}_{fingerprint[:12]}"
+
+
+class SavedUpload:
+    """讓工作區保存的來源檔可沿用現有上傳讀取流程。"""
+    def __init__(self, path, name=None):
+        self.path = Path(path)
+        self.name = name or self.path.name
+
+    def getvalue(self):
+        return self.path.read_bytes()
+
+    def getbuffer(self):
+        return memoryview(self.getvalue())
+
+
+def discover_saved_datasets():
+    records = []
+    if not OUTPUTS_ROOT.is_dir():
+        return records
+    for manifest in (OUTPUTS_ROOT / "web").glob("*/source.json"):
+        try:
+            record = json.loads(manifest.read_text(encoding="utf-8"))
+            path = Path(record["path"]).resolve()
+            path.relative_to(OUTPUTS_ROOT.resolve())
+            if path.is_file() and path.suffix.lower().lstrip(".") in SUPPORTED_DATA_EXTENSIONS:
+                records.append({**record, "path": str(path), "manifest": str(manifest)})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(records, key=lambda item: item.get("saved_at", ""), reverse=True)
+
+
+def persist_uploaded_source(uploaded_file):
+    """將使用者已上傳來源檔保存於其資料工作區，以供日後選回。"""
+    content = uploaded_file.getvalue()
+    fingerprint = hashlib.sha256(content).hexdigest()
+    suffix = Path(uploaded_file.name).suffix.lower()
+    if suffix.lstrip(".") not in SUPPORTED_DATA_EXTENSIONS:
+        return
+    workspace_id = dataset_workspace_id(uploaded_file.name, fingerprint)
+    folder = OUTPUTS_ROOT / "web" / workspace_id
+    folder.mkdir(parents=True, exist_ok=True)
+    source_path = folder / f"source{suffix}"
+    manifest = folder / "source.json"
+    if not source_path.exists():
+        source_path.write_bytes(content)
+    if not manifest.exists():
+        manifest.write_text(json.dumps({"name": uploaded_file.name,
+                                        "fingerprint": fingerprint,
+                                        "path": str(source_path),
+                                        "saved_at": datetime.now().isoformat(timespec="seconds")},
+                                       ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _restore_workspace(workspace_id):
+    """恢復工作區欄位設定與最近成果索引。"""
+    path = workspace_state_file(workspace_id)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    restored = {"setup": saved.get("setup", {}), "results": {}}
+    restored["_saved_pa_progress"] = saved.get("pa_progress")
+    for step, item in saved.get("results", {}).items():
+        out_dir = Path(item.get("output_dir", ""))
+        report_path = out_dir / "report.txt"
+        if not out_dir.is_dir() or not report_path.is_file():
+            continue
+        result = {"report_text": report_path.read_text(encoding="utf-8"),
+                  "output_dir": str(out_dir),
+                  "images": [str(p) for p in sorted(out_dir.glob("*.png"))]}
+        csv_path = out_dir / "model_comparison_table.csv"
+        if csv_path.exists():
+            result["csv_path"] = str(csv_path)
+        restored["results"][step] = {
+            "result": result, "title": item.get("title", step),
+            "full_title": item.get("full_title", item.get("title", step)),
+            "html": "<!doctype html><meta charset='utf-8'><pre>" +
+                    html.escape(result["report_text"]) + "</pre>",
+        }
+    saved_partb = saved.get("partb", {})
+    if saved_partb:
+        train_path, test_path = Path(saved_partb.get("train_path", "")), Path(saved_partb.get("test_path", ""))
+        if train_path.is_file() and test_path.is_file():
+            restored["partb"] = {
+                "train": _read_saved_table(train_path), "test": _read_saved_table(test_path),
+                "choices": saved_partb.get("choices", {}),
+                "source_fingerprint": saved_partb.get("source_fingerprint"),
+                "preprocessing": saved_partb.get("preprocessing", {}),
+            }
+    saved_cleaned = saved.get("cleaned", {})
+    cleaned_path = Path(saved_cleaned.get("path", ""))
+    if cleaned_path.is_file():
+        restored.update({"cleaned_df": _read_saved_table(cleaned_path),
+                         "cleaned_target": saved_cleaned.get("target"),
+                         "cleaned_source": saved_cleaned.get("source"),
+                         "use_cleaned": bool(saved_cleaned.get("use_cleaned", False))})
+    return restored
+
+
+def _read_saved_table(path):
+    path = Path(path)
+    if path.suffix.lower() == ".csv":
+        for encoding in ("utf-8-sig", "utf-8", "cp950", "big5"):
+            try:
+                return pd.read_csv(path, encoding=encoding)
+            except UnicodeDecodeError:
+                continue
+        raise ValueError(f"無法讀取保存的 CSV：{path.name}")
+    return read_uploaded_data(type("SavedUpload", (), {
+        "name": path.name, "getvalue": lambda self: path.read_bytes()
+    })())
+
+
+def _persist_workspace(workspace_id):
+    """保存設定與成果索引；來源檔由 persist_uploaded_source 單獨管理。"""
+    if not workspace_id:
+        return
+    results = {}
+    for step, item in st.session_state.get("results", {}).items():
+        out_dir = item.get("result", {}).get("output_dir")
+        if out_dir and Path(out_dir).is_dir():
+            results[step] = {"output_dir": out_dir, "title": item.get("title"),
+                             "full_title": item.get("full_title")}
+    path = workspace_state_file(workspace_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{threading.get_ident()}.tmp")
+    pa_state = st.session_state.get("pa") or {}
+    pa_dir = Path(pa_state.get("output_dir", ""))
+    cleaned_path = pa_dir / "cleaned_data.csv"
+    cleaned_meta = ({"path": str(cleaned_path), "target": pa_state.get("target"),
+                     "source": pa_state.get("source"),
+                     "use_cleaned": bool(st.session_state.get("use_cleaned", False))}
+                    if cleaned_path.is_file() else {})
+    pa_progress = st.session_state.get("_saved_pa_progress")
+    if pa_state and pa_state.get("result") is None and pa_state.get("answers") is not None:
+        pa_progress = {"source": pa_state.get("source"), "target": pa_state.get("target"),
+                       "answers": pa_state.get("answers", []),
+                       "draft": st.session_state.get(f"pa_input_{pa_state.get('n', 0)}")}
+    temporary.write_text(json.dumps({"setup": st.session_state.get("setup", {}),
+                                     "results": results,
+                                     "cleaned": cleaned_meta,
+                                     "pa_progress": pa_progress,
+                                     "partb": ({"train_path": st.session_state["results"].get("partb", {}).get("result", {}).get("train_path"),
+                                                "test_path": st.session_state["results"].get("partb", {}).get("result", {}).get("test_path"),
+                                                "choices": st.session_state["partb"].get("choices", {}),
+                                                "source_fingerprint": st.session_state["partb"].get("source_fingerprint"),
+                                                "preprocessing": st.session_state["partb"].get("preprocessing", {})}
+                                               if st.session_state.get("partb") else {})},
+                                    ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def discover_saved_reports():
+    """列出網頁版與命令列版 outputs 目錄中的文字報告。"""
+    if not OUTPUTS_ROOT.is_dir():
+        return []
+    paths = set(OUTPUTS_ROOT.rglob("*.txt")) | set(OUTPUTS_ROOT.rglob("*.md"))
+    reports = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        # Part_a 的 report.txt 與 cleaning_log.txt 是相同內容，清單只列一份。
+        if path.name == "cleaning_log.txt" and (path.parent / "report.txt").exists():
+            continue
+        try:
+            modified = path.stat().st_mtime
+            relative = path.relative_to(OUTPUTS_ROOT)
+        except OSError:
+            continue
+        label = f"{relative.parent / path.name}｜{datetime.fromtimestamp(modified):%Y-%m-%d %H:%M}"
+        reports.append({"path": str(path), "label": label, "modified": modified})
+    return sorted(reports, key=lambda item: item["modified"], reverse=True)
+
+
+def discover_saved_models():
+    """列出 outputs 中由 Part 4 保存的模型 artifact。"""
+    if not OUTPUTS_ROOT.is_dir():
+        return []
+    models = []
+    for path in OUTPUTS_ROOT.rglob("*.joblib"):
+        try:
+            modified = path.stat().st_mtime
+            relative = path.relative_to(OUTPUTS_ROOT)
+        except OSError:
+            continue
+        models.append({
+            "path": str(path),
+            "label": f"{relative}｜{datetime.fromtimestamp(modified):%Y-%m-%d %H:%M}",
+            "modified": modified,
+        })
+    return sorted(models, key=lambda item: item["modified"], reverse=True)
+
+
+def _open_history_report():
+    selected_path = st.session_state.get("history_report_choice")
+    if selected_path:
+        st.session_state["history_report_to_view"] = selected_path
+        st.session_state["page_nav"] = HISTORY_PAGE
+
+
+history_reports = discover_saved_reports()
+history_report_labels = {item["path"]: item["label"] for item in history_reports}
+if st.session_state.get("history_report_choice") not in set(history_report_labels):
+    st.session_state.pop("history_report_choice", None)
+
+if "setup" not in st.session_state:
+    st.session_state["setup"] = {}
+if "partb" not in st.session_state:
+    st.session_state["partb"] = None
+
+with st.sidebar:
+    st.header("資料與頁面")
+    font_label = st.radio("文字大小", list(FONT_SCALES.keys()), index=0,
+                          horizontal=True, key="font_size")
+    st.divider()
+    saved_datasets = discover_saved_datasets()
+    data_mode = st.radio("資料來源", ["上傳新資料", "選擇已保存資料"],
+                         index=1 if saved_datasets else 0,
+                         key="data_source_mode", horizontal=True)
+    if data_mode == "上傳新資料":
+        uploaded = st.file_uploader("原始資料（CSV／Excel／JSON／Parquet）",
+                                   type=SUPPORTED_DATA_EXTENSIONS, key="raw")
+        if uploaded is not None:
+            try:
+                persist_uploaded_source(uploaded)
+                st.caption("已在本機工作區保存來源檔，可於日後從「已保存資料」選回。")
+            except OSError as error:
+                st.warning(f"來源檔未能保存：{error}")
+    elif saved_datasets:
+        saved_options = {item["path"]: item for item in saved_datasets}
+        if st.session_state.get("saved_dataset_choice") not in saved_options:
+            st.session_state.pop("saved_dataset_choice", None)
+        selected_saved = st.selectbox(
+            "已保存的原始資料", list(saved_options),
+            format_func=lambda path: (f"{saved_options[path]['name']}｜"
+                                      f"{Path(path).parent.name}"), key="saved_dataset_choice")
+        saved_record = saved_options[selected_saved]
+        uploaded = SavedUpload(selected_saved, saved_record["name"])
+    else:
+        uploaded = None
+        st.info("目前沒有保存的資料檔。上傳資料後會保存於本機 outputs/web 工作區。")
+    st.caption("來源檔保存在此程式的 outputs/web 工作區，供後續選取與恢復分析。")
+    st.divider()
+    page = st.radio("步驟", PAGES, label_visibility="collapsed", key="page_nav")
+    st.caption(PAGE_HINTS.get(page, ""))
+    st.divider()
+    st.subheader("歷史報告庫")
+    if history_reports:
+        st.caption(f"已找到 {len(history_reports)} 份保存的報告")
+        st.selectbox(
+            "選擇舊報告", [None] + [item["path"] for item in history_reports],
+            format_func=lambda path: "選擇一份報告" if path is None else history_report_labels[path],
+            key="history_report_choice",
+        )
+        st.button("開啟所選報告", on_click=_open_history_report,
+                  disabled=not st.session_state.get("history_report_choice"),
+                  use_container_width=True)
+    else:
+        st.caption("尚無保存報告；完成分析後，報告會出現在這裡。")
+
+
+def reset_dataset_state():
+    """清除依賴目前原始資料的分析結果與欄位選擇。"""
+    state_keys = (
+        "setup", "cleaned_df", "cleaned_target", "cleaned_source", "use_cleaned",
+        "pa", "p1", "partb", "results", "partb_editor_base",
+        "partb_editor_revision", "partb_editor_schema", "partb_apply_scale",
+        "_saved_pa_progress",
+    )
+    for key in state_keys:
+        st.session_state.pop(key, None)
+
+    # 這些欄位選擇可能不再存在於新資料的欄位清單中。
+    widget_keys = (
+        "target_select", "pa_target", "pa_use_check", "p1_source", "partb_apply_scale",
+        "partb_apply_scale_button", "p4_target", "p4_task", "p4_confirm",
+    )
+    for key in widget_keys:
+        st.session_state.pop(key, None)
+    for key in list(st.session_state):
+        if key.startswith(("pa_input_", "p3_", "partb_editor_")):
+            st.session_state.pop(key, None)
+
+
+def read_uploaded_csv(uploaded_file):
+    """讀取常見 UTF-8 與繁體中文 Windows CSV 編碼。"""
+    content = uploaded_file.getvalue()
+    last_decode_error = None
+    for encoding in ("utf-8-sig", "utf-8", "cp950", "big5"):
+        try:
+            return pd.read_csv(io.BytesIO(content), encoding=encoding)
+        except UnicodeDecodeError as error:
+            last_decode_error = error
+    raise ValueError(
+        "無法辨識 CSV 編碼。請將檔案另存為 UTF-8，或確認是否為 Big5／CP950 編碼。"
+    ) from last_decode_error
+
+
+def read_uploaded_data(uploaded_file):
+    """讀取網頁支援的 CSV、Excel、JSON 與 Parquet 檔案。"""
+    suffix = Path(uploaded_file.name).suffix.lower()
+    content = uploaded_file.getvalue()
+    if suffix == ".csv":
+        return read_uploaded_csv(uploaded_file)
+    if suffix in (".xlsx", ".xls"):
+        return pd.read_excel(io.BytesIO(content))
+    if suffix == ".json":
+        return pd.read_json(io.BytesIO(content))
+    if suffix == ".parquet":
+        return pd.read_parquet(io.BytesIO(content))
+    raise ValueError("不支援此檔案格式。請使用 CSV、XLSX、XLS、JSON 或 Parquet。")
+
+
+def dataframe_fingerprint(df):
+    """為目前資料內容產生指紋，供檢查 Part_b 是否仍對應本次分析資料。"""
+    digest = hashlib.sha256()
+    digest.update(repr(list(df.columns)).encode("utf-8"))
+    digest.update(repr([str(dtype) for dtype in df.dtypes]).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(df, index=True, categorize=True).values.tobytes())
+    return digest.hexdigest()
+
+
+def partb_mismatches(partb, df, target, task_type, id_cols, leakage_cols):
+    """列出 Part_b 結果與目前資料／模型設定不一致的項目。"""
+    choices = partb.get("choices", {})
+    mismatches = []
+    if partb.get("source_fingerprint") != dataframe_fingerprint(df):
+        mismatches.append("資料內容（原始／清洗後資料已變更）")
+    if choices.get("target") != target:
+        mismatches.append("Target")
+    if choices.get("task_type") != task_type:
+        mismatches.append("任務類型")
+    if set(choices.get("id_cols", [])) != set(id_cols):
+        mismatches.append("ID 欄位")
+    if set(choices.get("leakage_cols", [])) != set(leakage_cols):
+        mismatches.append("Leakage 欄位")
+    return mismatches
+
+
+def switch_dataset_workspace(previous_fingerprint, next_fingerprint):
+    """切換資料時保存舊分析狀態，並還原曾使用過的資料狀態。"""
+    state_keys = (
+        "setup", "cleaned_df", "cleaned_target", "cleaned_source", "use_cleaned",
+        "pa", "p1", "partb", "results", "partb_editor_base",
+        "partb_editor_revision", "partb_editor_schema", "partb_apply_scale",
+        "_saved_pa_progress",
+    )
+    workspaces = st.session_state.setdefault("_dataset_workspaces", {})
+    if previous_fingerprint is not None:
+        workspaces[previous_fingerprint] = {
+            key: st.session_state[key] for key in state_keys if key in st.session_state
+        }
+
+    reset_dataset_state()
+    restored = workspaces.get(next_fingerprint, {}) if next_fingerprint is not None else {}
+    for key, value in restored.items():
+        st.session_state[key] = value
+    st.session_state.setdefault("setup", {})
+    st.session_state.setdefault("partb", None)
+
+
+uploaded_fingerprint = (hashlib.sha256(uploaded.getbuffer()).hexdigest()
+                        if uploaded is not None else None)
+workspace_id = (dataset_workspace_id(uploaded.name, uploaded_fingerprint)
+                if uploaded is not None else None)
+previous_fingerprint = st.session_state.get("_dataset_fingerprint")
+if previous_fingerprint != uploaded_fingerprint:
+    switch_dataset_workspace(previous_fingerprint, uploaded_fingerprint)
+    st.session_state["_dataset_fingerprint"] = uploaded_fingerprint
+    if uploaded_fingerprint is not None:
+        restored = _restore_workspace(workspace_id)
+        for key, value in restored.items():
+            if key not in st.session_state or not st.session_state[key]:
+                st.session_state[key] = value
+
+
+_scale = FONT_SCALES[font_label]
+st.markdown(f"""<style>
+div[data-testid="stColumn"]:has(.st-key-hints_panel) {{ position: sticky; top: 4rem; align-self: flex-start; }}
+div:has(> .st-key-hints_panel) {{ position: sticky; top: 4rem; align-self: flex-start; }}
+.st-key-hints_panel {{ max-height: calc(100vh - 6rem); overflow-y: auto; }}
+[data-testid="stMarkdownContainer"] table {{ display: block; overflow-x: auto; max-width: 100%; }}
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] li,
+[data-testid="stMarkdownContainer"] td,
+[data-testid="stMarkdownContainer"] th,
+[data-testid="stWidgetLabel"] p,
+[data-testid="stCaptionContainer"] p,
+[data-testid="stSidebar"] label p,
+[data-testid="stDownloadButton"] button p,
+[data-testid="stButton"] button p {{ font-size: {_scale}rem !important; }}
+</style>""", unsafe_allow_html=True)
+
+upload_error = None
+if uploaded is not None:
+    try:
+        uploaded_df = read_uploaded_data(uploaded)
+    except Exception as error:
+        uploaded_df = None
+        upload_error = f"資料檔讀取失敗：{type(error).__name__}: {error}"
+        st.error(upload_error)
+else:
+    uploaded_df = None
+cleaned_df = st.session_state.get("cleaned_df")
+use_cleaned = (st.session_state.get("use_cleaned", False) and cleaned_df is not None
+               and uploaded is not None and st.session_state.get("cleaned_source") == uploaded.name)
+raw_df = cleaned_df if use_cleaned else uploaded_df
+if raw_df is not None:
+    with st.sidebar:
+        source_text = "清洗後資料" if use_cleaned else "原始檔"
+        st.info(f"目前資料來源：{source_text}\n\n列數 {len(raw_df):,}；欄數 {raw_df.shape[1]:,}")
+
+
+def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
+    """共用設定（Target、任務、ID、Leakage）：選一次，之後步驟沿用。"""
+    saved = st.session_state["setup"]
+    cols = list(df.columns)
+    target = st.selectbox("Target（Y）欄位", cols,
+                          index=cols.index(saved["target"]) if saved.get("target") in cols else 0,
+                          key="target_select")
+    warn_target_mismatch(target)
+    setup = {"target": target}
+    if need_task:
+        choices = task_options or SUPERVISED_TASKS
+        labels = list(choices.keys())
+        task_label_by_value = {value: label for label, value in choices.items()}
+        current = task_label_by_value.get(saved.get("task_type"), labels[0])
+        setup["task_type"] = choices[st.radio("任務類型", labels, index=labels.index(current), horizontal=True)]
+    feature_pool = [c for c in cols if c != target]
+    if need_id:
+        setup["id_cols"] = st.multiselect("ID 欄位（不作為特徵）", feature_pool,
+                                          default=[c for c in saved.get("id_cols", []) if c in feature_pool])
+        remaining = [c for c in feature_pool if c not in setup["id_cols"]]
+        setup["leakage_cols"] = st.multiselect("疑似 Leakage 欄位（不作為特徵）", remaining,
+                                               default=[c for c in saved.get("leakage_cols", []) if c in remaining])
+    else:
+        setup["id_cols"], setup["leakage_cols"] = [], []
+    if st.button("儲存為共用設定"):
+        st.session_state["setup"] = dict(setup)
+        st.success("已儲存，之後步驟會沿用。")
+    return setup
+
+
+def _is_rule(s):
+    s = s.strip()
+    return len(s) >= 10 and set(s) == {"="}
+
+
+def to_md(text):
+    """把報告文字轉成 Markdown：
+    ===/標題/=== 轉成小標題；單獨的 === 分隔線略過；
+    一般文字行尾補兩個空白換行；表格行保持原樣。"""
+    lines = text.split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if _is_rule(s):
+            if i + 2 < len(lines) and _is_rule(lines[i + 2]) and lines[i + 1].strip():
+                out += ["", "### " + lines[i + 1].strip(), ""]
+                i += 3
+                continue
+            i += 1
+            continue
+        if not s or s.startswith("|"):
+            out.append(lines[i])
+        else:
+            out.append(lines[i] + "  ")
+        i += 1
+    return "\n".join(out)
+
+
+def ensure_output_archive(output_dir):
+    """把本次輸出目錄打包一次；之後直接重用，避免反覆壓縮模型檔。"""
+    output_path = Path(output_dir)
+    archive_path = output_path / "完整成果.zip"
+    if archive_path.exists():
+        return archive_path
+    temporary_archive = output_path / ".完整成果.zip.tmp"
+    with zipfile.ZipFile(temporary_archive, "w", compression=zipfile.ZIP_DEFLATED,
+                         compresslevel=1) as archive:
+        for file_path in sorted(output_path.rglob("*")):
+            if file_path.is_file() and file_path not in (archive_path, temporary_archive):
+                archive.write(file_path, file_path.relative_to(output_path))
+    os.replace(temporary_archive, archive_path)
+    return archive_path
+
+
+def show_report(result, title="報告"):
+    st.subheader(title)
+    st.markdown(to_md(result["report_text"]))
+    for img in result.get("images", []):
+        st.image(img)
+    out_dir = result.get("output_dir")
+    tables_dir = Path(out_dir) / "tables" if out_dir else None
+    if out_dir and Path(out_dir).is_dir():
+        output_path = Path(out_dir)
+        st.caption(f"本次成果已保存於：{output_path}")
+        archive_path = ensure_output_archive(output_path)
+        st.download_button(
+            "下載本次完整成果（ZIP）", archive_path.read_bytes(),
+            file_name=archive_path.name, mime="application/zip",
+            key=f"download_archive_{output_path.resolve()}",
+        )
+    if tables_dir is not None and tables_dir.is_dir():
+        csv_files = sorted(tables_dir.glob("*.csv"))
+        if csv_files:
+            st.markdown("**表格下載（CSV，Excel 可直接開啟）**")
+            cols = st.columns(3)
+            for i, csv_file in enumerate(csv_files):
+                with cols[i % 3]:
+                    st.download_button(csv_file.stem, csv_file.read_bytes(),
+                                       file_name=csv_file.name, mime="text/csv",
+                                       key=f"dl_{csv_file}")
+
+
+def render_hints(items, title="建議與提醒"):
+    st.markdown(f"#### {title}")
+    if not items:
+        st.success("目前沒有需要特別處理的項目。")
+        return
+    for level, text in items:
+        if level == "warn":
+            st.warning(text)
+        else:
+            st.info(text)
+
+
+def _pa_answer(q, key):
+    """把畫面上的答案轉成 part_a.interview 需要的格式。"""
+    value = st.session_state.get(key)
+    kind = q["kind"]
+    if kind == "multi_index":
+        return [q["labels"].index(x) for x in (value or [])]
+    if kind == "multi_names":
+        return list(value or [])
+    if kind == "yes_no":
+        return value == "是"
+    return value
+
+
+def _pa_advance(pa, answer=None, start=False):
+    """送出一題的答案，前進到下一題；全部問完時保存結果。"""
+    gen = pa["gen"]
+    if not start:
+        pa.setdefault("answers", []).append(answer)
+    try:
+        q = next(gen) if start else gen.send(answer)
+        while q["kind"] == "info":
+            q = gen.send(None)
+        pa["q"] = q
+    except StopIteration as stop:
+        pa["q"] = None
+        pa["result"] = stop.value
+    pa["n"] += 1
+
+
+def _pa_submit():
+    pa = st.session_state["pa"]
+    _pa_advance(pa, _pa_answer(pa["q"], f"pa_input_{pa['n']}"))
+
+
+def _resume_pa_progress(saved_progress, source_df, source_name):
+    """依保存的答案重播 interview generator，回到尚未完成的題目。"""
+    if (not saved_progress or saved_progress.get("source") != source_name
+            or not isinstance(saved_progress.get("answers"), list)):
+        return None
+    generator = part_a.interview(source_df, saved_progress.get("target"))
+    state = {"gen": generator, "source": source_name, "target": saved_progress.get("target"),
+             "df_before": source_df.copy(), "q": None, "n": 0, "result": None,
+             "answers": [], "output_dir": None}
+
+    def advance(answer=None, start=False):
+        try:
+            question = next(generator) if start else generator.send(answer)
+            while question["kind"] == "info":
+                question = generator.send(None)
+            state["q"] = question
+        except StopIteration as stop:
+            state["q"] = None
+            state["result"] = stop.value
+        state["n"] += 1
+
+    advance(start=True)
+    for answer in saved_progress["answers"]:
+        state["answers"].append(answer)
+        if state["result"] is not None:
+            break
+        advance(answer)
+    return state
+
+
+def _pa_set_use():
+    st.session_state["use_cleaned"] = bool(st.session_state.get("pa_use_check", False))
+
+
+def _pa_show_result(pa):
+    work, steps, log = pa["result"]
+    if not pa.get("output_dir"):
+        pa["output_dir"] = str(core.new_persistent_output_dir("part_a", workspace_id))
+    output_path = Path(pa["output_dir"])
+    rep = core.MemoryReport(output_path)
+    part_a.write_log(rep, log, pa["df_before"], work, pa["target"])
+    work.to_csv(output_path / "cleaned_data.csv", index=False, encoding="utf-8-sig")
+    (output_path / "cleaning_steps.json").write_text(
+        json.dumps(steps, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (output_path / "cleaning_log.txt").write_text(rep.text(), encoding="utf-8")
+    st.subheader("清洗結果")
+    before_n = len(pa["df_before"])
+    if before_n and len(work) / before_n < 0.5:
+        st.error(f"清洗後只剩 {len(work):,} 列（原始 {before_n:,} 列，剩 {len(work) / before_n:.0%}）。"
+                 "請檢查下方清理紀錄中的刪除步驟是否正確，必要時重新清洗。")
+    st.markdown(to_md(rep.text()))
+    stem = Path(pa["source"]).stem
+    st.download_button("下載清洗後資料（CSV）", work.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"{stem}_cleaned.csv", mime="text/csv")
+    st.download_button("下載清理紀錄（TXT）", rep.text().encode("utf-8"),
+                       file_name=f"{stem}_cleaning_log.txt", mime="text/plain")
+    archive_path = ensure_output_archive(output_path)
+    st.caption(f"清洗成果已保存於：{output_path}")
+    st.download_button("下載本次完整成果（ZIP）", archive_path.read_bytes(),
+                       file_name=archive_path.name, mime="application/zip",
+                       key=f"download_archive_{output_path.resolve()}")
+    st.session_state["cleaned_df"] = work
+    st.session_state["cleaned_target"] = pa["target"]
+    # 共用 Target 跟著 Part_a 的設定走，後續步驟不必再手動改
+    st.session_state["setup"] = {**st.session_state.get("setup", {}), "target": pa["target"]}
+    st.session_state["cleaned_source"] = pa["source"]
+    st.checkbox("後續步驟改用清洗後的資料（推薦）", value=st.session_state.get("use_cleaned", False),
+                key="pa_use_check", on_change=_pa_set_use)
+    st.caption("勾選即生效，不需要重新清洗。取消勾選則後續步驟使用原始檔。"
+               "上方「目前資料來源」會顯示目前實際使用的資料。")
+
+
+def report_to_html(md_text, title):
+    """把 to_md 產生的 Markdown 轉成獨立 HTML（表格與標題保留），給瀏覽器另開。"""
+    import html as _html
+    import re as _re
+
+    def cells(row):
+        inner = row.strip()
+        if inner.startswith("|"):
+            inner = inner[1:]
+        if inner.endswith("|"):
+            inner = inner[:-1]
+        return [c.strip().replace("\\|", "|") for c in _re.split(r"(?<!\\)\|", inner)]
+
+    body, lines, i = [], md_text.split("\n"), 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append(lines[i])
+                i += 1
+            head = cells(rows[0])
+            html_rows = ["<tr>" + "".join(f"<th>{_html.escape(c)}</th>" for c in head) + "</tr>"]
+            for r in rows[2:]:
+                html_rows.append("<tr>" + "".join(f"<td>{_html.escape(c)}</td>" for c in cells(r)) + "</tr>")
+            body.append("<table>" + "".join(html_rows) + "</table>")
+            continue
+        if s.startswith("### "):
+            body.append(f"<h2>{_html.escape(s[4:])}</h2>")
+        elif s:
+            body.append(f"<p>{_html.escape(s)}</p>")
+        i += 1
+    css = """body{font-family:'Microsoft JhengHei','PingFang TC',sans-serif;max-width:1100px;
+margin:24px auto;padding:0 16px;line-height:1.7;color:#222}
+table{border-collapse:collapse;margin:12px 0;width:100%}
+th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;vertical-align:top}
+th{background:#f2f2f2}h1{font-size:1.5rem}h2{font-size:1.25rem;margin-top:28px;border-bottom:2px solid #444}"""
+    return (f"<!doctype html><html lang='zh-Hant'><head><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{_html.escape(title)}</title><style>{css}</style></head><body>"
+            f"<h1>{_html.escape(title)}</h1>" + "\n".join(body) + "</body></html>")
+
+
+def data_source_text():
+    """各頁共用：說明本頁實際使用的資料。"""
+    if use_cleaned:
+        return f"本頁使用資料：清洗後資料（{uploaded.name} 經 Part_a 清洗），列數 {len(raw_df):,}、欄數 {raw_df.shape[1]:,}"
+    return f"本頁使用資料：原始檔 {uploaded.name}，列數 {len(raw_df):,}、欄數 {raw_df.shape[1]:,}"
+
+
+def open_report_button(html_doc, label="在新視窗開啟報告"):
+    """按一下在新的瀏覽器分頁開啟獨立報告；每按一次開一個新分頁（瀏覽器會擋自動彈出，所以需要點擊）。"""
+    payload = json.dumps(html_doc, ensure_ascii=False).replace("</", "<\\/")
+    components.html(f"""
+<button id="open-report" style="padding:8px 16px;border:1px solid #888;border-radius:6px;background:#262730;color:#fff;cursor:pointer;font-size:15px;">{label}</button>
+<script>
+const reportHtml = {payload};
+document.getElementById("open-report").onclick = function () {{
+  const w = window.open("", "_blank");
+  if (!w) {{ alert("瀏覽器擋下了彈出視窗，請允許此網站開啟彈出視窗後再按一次。"); return; }}
+  w.document.open(); w.document.write(reportHtml); w.document.close();
+}};
+</script>""", height=56)
+
+
+def manual_button(key):
+    """下載操作手冊（與 app.py 放同一資料夾的 操作說明.html）。"""
+    manual = Path(__file__).resolve().parent / "操作說明.html"
+    if manual.exists():
+        open_report_button(manual.read_text(encoding="utf-8"), label="在新視窗開啟操作手冊")
+    else:
+        st.caption("找不到「操作說明.html」，請放在 app.py 同一個資料夾。")
+
+
+def remember_report(step, result, title):
+    """把執行結果存在工作階段，換頁後可以再看，並能在新分頁開啟。"""
+    full_title = f"{title}｜{uploaded.name}｜{datetime.now():%H:%M:%S}"
+    store = st.session_state.setdefault("results", {})
+    store[step] = {"result": result, "title": title, "full_title": full_title,
+                   "html": report_to_html(to_md(result["report_text"]), full_title)}
+
+
+def show_remembered(step):
+    """顯示該步驟最近一次的結果（包含開新視窗按鈕）。"""
+    item = st.session_state.get("results", {}).get(step)
+    if item:
+        st.divider()
+        st.caption(f"最近一次結果：{item['full_title']}")
+        open_report_button(item["html"])
+        show_report(item["result"], item["title"])
+
+
+# ---- 背景任務：長時間訓練在背景執行，換頁不會中斷，回來可看結果 ----
+GRID_CONFIRM_FITS = 150  # 預計訓練次數超過此值，需先勾選確認
+
+
+def _job_store():
+    """每個 Streamlit 工作階段各自保存背景任務。"""
+    return st.session_state.setdefault("_jobs", {})
+
+
+def job_busy():
+    return any(j["status"] == "running" for j in _job_store().values())
+
+
+def start_job(step, title, fn, *args, **kwargs):
+    job = {"status": "running", "started": time.time(), "title": title,
+           "source_fingerprint": st.session_state.get("_dataset_fingerprint"),
+           "progress": {"done": 0, "total": 0, "message": "準備中", "last": time.time()}}
+    _job_store()[step] = job
+
+    def work():
+        progress.bind(job["progress"])
+        try:
+            job["result"] = fn(*args, **kwargs)
+            job["status"] = "done"
+        except Exception as error:
+            job["error"] = f"{type(error).__name__}: {error}"
+            job["status"] = "error"
+        finally:
+            progress.unbind()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def job_panel(step):
+    """顯示背景任務狀態；完成後把結果存入 results，供換頁後查看。"""
+    job = _job_store().get(step)
+    if not job:
+        return
+    if job.get("source_fingerprint") != st.session_state.get("_dataset_fingerprint"):
+        return
+    if job["status"] == "running":
+        snap = progress.snapshot(job["progress"])
+        now = time.time()
+        st.info(f"{job['title']} 執行中（已花 {int(now - job['started'])} 秒）。"
+                "可以切換到其他頁面，任務會在背景繼續；回來按「重新整理狀態」。")
+        if snap["total"]:
+            st.progress(min(snap["done"] / snap["total"], 1.0))
+            st.caption(f"進度：{min(snap['done'], snap['total'])} / {snap['total']}　"
+                       f"目前：{snap['message']}　（距上一步 {int(now - snap['last'])} 秒）")
+        st.caption("提示：GridSearch 每個模型內部不另外顯示進度，只會在模型之間更新。"
+                   "若「距上一步」的秒數持續變大且很久沒更新，才可能是卡住。")
+        if st.button("重新整理狀態", key=f"refresh_{step}"):
+            st.rerun()
+    elif job["status"] == "error":
+        st.error(f"執行失敗：{job['error']}")
+        job["status"] = "consumed"
+    elif job["status"] == "done":
+        remember_report(step, job["result"], job["title"])
+        job["status"] = "consumed"
+
+
+def slow_warning(rows, selected):
+    """資料量大或含 SVM／神經網路時，事先提醒可能很慢。"""
+    heavy = [n for n in selected if any(k in n for k in ("SVC", "SVR", "DNN", "MLP"))]
+    if (heavy and rows > 5000) or rows > 50000:
+        names = "、".join(heavy) if heavy else "所選模型"
+        st.warning(f"資料有 {rows:,} 列，{names} 訓練時間可能較長（數分鐘以上）。"
+                   "執行後可切換頁面，任務會在背景繼續。")
+
+
+def grid_cv_folds(task, y_train):
+    """依訓練資料估計 GridSearchCV 可用的折數。"""
+    if task != "classification":
+        return min(5, len(pd.Series(y_train).dropna()))
+    counts = pd.Series(y_train).value_counts(dropna=True)
+    if counts.empty:
+        return 0
+    return min(5, int(counts.min()))
+
+
+def grid_fit_count(task, selected, folds=5):
+    """估計 GridSearchCV 總訓練次數（每組參數乘以實際折數）。"""
+    module = part_4_regression if task == "regression" else part_4_classification
+    catalog = module.make_catalog()
+    total = 0
+    for name in selected:
+        size = 1
+        for values in catalog.get(name, {}).get("grid", {}).values():
+            size *= len(values)
+        total += size * folds
+    return total
+
+
+def p3_param_input(task, name, spec):
+    """依參數定義產生輸入元件，回傳參數值。"""
+    key = f"p3_{task}_{name}_{spec['name']}"
+    label = f"{spec['name']}：{spec.get('label', '')}"
+    kind = spec["kind"]
+    if kind == "tuple":
+        default_text = ",".join(str(x) for x in spec["default"])
+        raw = st.text_input(label, value=default_text, key=key)
+        try:
+            parts = tuple(int(x) for x in raw.replace("，", ",").split(",") if x.strip())
+            if parts and all(p > 0 for p in parts):
+                return parts
+        except ValueError:
+            pass
+        st.warning(f"「{spec['name']}」格式不對，請輸入如 64,32 或 100（正整數，用逗號分隔）。暫時使用預設值 {default_text}。")
+        return spec["default"]
+    if kind == "choice":
+        return st.selectbox(label, spec["choices"], index=spec["choices"].index(spec["default"]), key=key)
+    if kind == "none_int":
+        unlimited = st.checkbox(f"{label}（不限制）", value=spec["default"] is None, key=key + "_unlimited")
+        if unlimited:
+            return None
+        return int(st.number_input(label, min_value=int(spec["min"]), max_value=int(spec["max"]),
+                                   value=int(spec["default"] or spec["min"]), step=1, key=key))
+    if kind == "int":
+        return int(st.number_input(label, min_value=int(spec["min"]), max_value=int(spec["max"]),
+                                   value=int(spec["default"]), step=1, key=key))
+    return float(st.number_input(label, min_value=float(spec["min"]), max_value=float(spec["max"]),
+                                 value=float(spec["default"]), format="%.6g", key=key))
+
+
+def target_sources():
+    """各步驟目前記下的 Target：Part_a、Part_b、共用設定。"""
+    found = {}
+    if st.session_state.get("cleaned_target"):
+        found["Part_a"] = st.session_state["cleaned_target"]
+    partb = st.session_state.get("partb")
+    if partb:
+        found["Part_b"] = partb["choices"]["target"]
+    saved = st.session_state.get("setup", {}).get("target")
+    if saved:
+        found["共用設定"] = saved
+    return found
+
+
+def warn_target_mismatch(current):
+    """目前選的 Target 與先前步驟不同時，跳出提醒。"""
+    diff = {k: v for k, v in target_sources().items() if v != current}
+    if diff:
+        detail = "、".join(f"{k}＝「{v}」" for k, v in diff.items())
+        st.warning(f"目前選的 Target 是「{current}」，但先前步驟用的是 {detail}。"
+                   "Target 不同時結果不能直接比較，請確認是否要改用同一個欄位。")
+
+
+def need_data():
+    if raw_df is None:
+        st.info("請先在左側上傳 CSV、Excel、JSON 或 Parquet 資料檔。")
+        return False
+    return True
+
+
+# ------------------------------------------------------------
+if page.startswith("首頁"):
+    st.title("資料分析工具")
+    manual_button("manual_home")
+    st.markdown(FLOW_GUIDE)
+
+elif page.startswith("Part 1"):
+    st.title("Part 1 資料品質診斷")
+    st.markdown("**注意**：只診斷、不修改資料；異常僅為線索，請依欄位意義判斷。"
+                "清洗或標準化後可以再跑一次，與前次結果比較。")
+    if need_data():
+        p1 = st.session_state.get("p1")
+        if p1 is None or p1["file"] != uploaded.name:
+            p1 = {"file": uploaded.name, "items": {}}
+            st.session_state["p1"] = p1
+        sources = {"原始檔": uploaded_df}
+        if cleaned_df is not None and st.session_state.get("cleaned_source") == uploaded.name:
+            sources["Part_a 清洗後"] = cleaned_df
+        partb = st.session_state.get("partb")
+        if partb is not None:
+            sources["Part_b 訓練集（標準化後）"] = partb["train"]
+        choice = st.selectbox("要診斷哪一份資料", list(sources.keys()), key="p1_source")
+        df_sel = sources[choice]
+        left, right = st.columns([3, 2])
+        with right:
+            with st.container(border=True, key="hints_panel"):
+                render_hints(hints.part1_hints(df_sel), f"建議與提醒（{choice}）")
+        with left:
+            st.caption(f"目前診斷：{choice}，列數 {len(df_sel):,}、欄數 {df_sel.shape[1]:,}")
+            if st.button("執行完整診斷", type="primary"):
+                with st.spinner("診斷中……"):
+                    result = core.run_part1(df_sel, f"{uploaded.name}（{choice}）",
+                                            workspace_id=workspace_id)
+                title = f"Part 1 報告｜{choice}｜{uploaded.name}｜{datetime.now():%H:%M:%S}"
+                report_html = report_to_html(to_md(result["report_text"]), title)
+                p1["items"][choice] = {
+                    "report_text": result["report_text"],
+                    "output_dir": result["output_dir"],
+                    "images": [result["heatmap_path"]] if result["heatmap_path"] else [],
+                    "metrics": hints.summary_metrics(df_sel),
+                    "title": title,
+                    "html": report_html,
+                }
+            item = p1["items"].get(choice)
+            if item:
+                open_report_button(item["html"])
+                show_report(item, f"報告：{choice}")
+            else:
+                st.info("尚未執行完整診斷。按上方按鈕產生報告。")
+            if len(p1["items"]) >= 2:
+                st.markdown("#### 前後比較（各次完整診斷的摘要）")
+                table = pd.DataFrame({label: it["metrics"] for label, it in p1["items"].items()})
+                st.dataframe(table, use_container_width=True)
+
+elif page.startswith("Part_a"):
+    st.title("Part_a 資料清洗")
+    st.markdown("**注意**：每一題都依偵測結果詢問，偵測只是提示，請依欄位意義判斷。"
+                "清洗不會覆蓋原始檔，結果另存為新檔。")
+    if uploaded_df is None:
+        st.info("請先在左側上傳 CSV、Excel、JSON 或 Parquet 資料檔。")
+    else:
+        pa = st.session_state.get("pa")
+        if pa is None and st.session_state.get("_saved_pa_progress"):
+            progress_state = st.session_state.pop("_saved_pa_progress")
+            pa = _resume_pa_progress(progress_state, uploaded_df, uploaded.name)
+            if pa is not None:
+                st.session_state["pa"] = pa
+                if progress_state.get("draft") is not None:
+                    st.session_state[f"pa_input_{pa['n']}"] = progress_state["draft"]
+        if pa is None or pa["source"] != uploaded.name:
+            target = st.selectbox("Target（Y）欄位", list(uploaded_df.columns), key="pa_target")
+            warn_target_mismatch(target)
+            if st.button("開始逐題清洗", type="primary"):
+                pa = {"gen": part_a.interview(uploaded_df, target), "source": uploaded.name,
+                      "df_before": uploaded_df.copy(), "target": target,
+                      "q": None, "n": 0, "result": None, "answers": []}
+                _pa_advance(pa, start=True)
+                st.session_state["pa"] = pa
+                st.rerun()
+        elif pa["result"] is not None:
+            _pa_show_result(pa)
+        else:
+            q = pa["q"]
+            st.markdown(f"**第 {pa['n'] + 1} 題**")
+            if q.get("table"):
+                st.dataframe(pd.DataFrame(q["table"]), hide_index=True, use_container_width=True)
+            if q.get("column"):
+                findings = hints.column_findings(pa["df_before"], q["column"])
+                st.caption("Part 1 對此欄的發現：" + ("；".join(findings) if findings else "無特別發現"))
+            key = f"pa_input_{pa['n']}"
+            if q["kind"] in ("multi_index", "multi_names"):
+                # 有建議時預設勾選；使用者可以直接按送出，或自行增減
+                st.multiselect(q["prompt"], q["labels"], default=q.get("default") or None, key=key)
+            elif q["kind"] == "yes_no":
+                st.radio(q["prompt"], ["是", "否"], horizontal=True, key=key)
+            else:
+                st.radio(q["prompt"], q["labels"], key=key)
+            st.button("送出此題", type="primary", on_click=_pa_submit)
+        if pa is not None and st.button("重新開始清洗"):
+            st.session_state.pop("pa", None)
+            st.rerun()
+
+elif page.startswith("Part_b"):
+    st.title("Part_b 切分與標準化")
+    st.markdown("**注意**：此步驟的訓練檔與測試檔會被 Part 3、Part 4 共用，請謹慎設定。"
+                "縮放與轉換參數只用訓練集擬合。")
+    if need_data():
+        st.caption(data_source_text())
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True)
+        split_label = st.radio("切分比例", list(SPLIT_CHOICES.keys()), horizontal=True)
+        split_method = st.radio("切分方式", ["random", "time_ratio", "time_cutoff"],
+                                format_func=lambda v: {"random": "隨機（分層）",
+                                                       "time_ratio": "依時間比例（不切斷同一時間點）",
+                                                       "time_cutoff": "依時間截止點"}[v],
+                                horizontal=True)
+        time_col, cutoff = None, None
+        if split_method != "random":
+            time_col = st.selectbox("時間欄位", [c for c in raw_df.columns if c != setup["target"]])
+            if split_method == "time_cutoff":
+                cutoff = st.text_input("截止點（早於此者為訓練，之後為測試）")
+        imbalance = "none"
+        if setup.get("task_type") == "classification":
+            imbalance = st.radio("類別不平衡處理（僅作用於訓練集）", ["none", "over", "under"],
+                                 format_func=lambda v: {"none": "不處理", "over": "隨機過採樣",
+                                                        "under": "隨機欠採樣"}[v], horizontal=True)
+
+        diag_rows = hints.numeric_table(raw_df, setup["target"], setup["id_cols"], setup["leakage_cols"])
+        inv_transform = {v: k for k, v in TRANSFORM_CHOICES.items()}
+        method_label = {"none": "不轉換", "log": "取自然對數 ln", "sqrt": "取平方根", "reciprocal": "取倒數 1/x"}
+        default_scale = "Z 分數（線性、SVM、K-Means）"
+        editor_df = pd.DataFrame({
+            "欄位": [r["column"] for r in diag_rows],
+            "轉換": [inv_transform[r["suggest_method"]] for r in diag_rows],
+            "縮放": [default_scale] * len(diag_rows),
+        })
+        editor_schema = editor_df["欄位"].tolist()
+        previous_editor_schema = st.session_state.get("partb_editor_schema")
+        if previous_editor_schema is not None and previous_editor_schema != editor_schema:
+            st.session_state["partb_editor_revision"] = int(
+                st.session_state.get("partb_editor_revision", 0)
+            ) + 1
+            st.session_state.pop("partb_editor_base", None)
+        st.session_state["partb_editor_schema"] = editor_schema
+        saved_editor_df = st.session_state.get("partb_editor_base")
+        if (isinstance(saved_editor_df, pd.DataFrame)
+                and saved_editor_df.get("欄位", pd.Series(dtype=object)).tolist()
+                == editor_df["欄位"].tolist()):
+            editor_df = saved_editor_df.copy()
+        editor_revision = int(st.session_state.get("partb_editor_revision", 0))
+        editor_key = f"partb_editor_{editor_revision}"
+        left, right = st.columns([3, 2])
+        with right:
+            render_hints(hints.partb_hints(raw_df, setup["target"], setup.get("task_type", "classification")),
+                         "類別與提醒")
+            st.markdown("#### 數值欄位建議")
+            st.caption("「轉換」欄已依偏態預填建議值，可在左側改成其他方式；建議僅供參考。")
+            if diag_rows:
+                st.dataframe(pd.DataFrame([{
+                    "欄位": r["column"],
+                    "偏態": None if r["info"]["skew"] != r["info"]["skew"] else round(r["info"]["skew"], 2),
+                    "建議轉換": method_label[r["suggest_method"]],
+                    "說明": r["suggest_text"],
+                    "離群值": r["outliers"] or 0,
+                    "數量級提醒": r["ratio_hint"],
+                } for r in diag_rows]), hide_index=True, use_container_width=True)
+        with left:
+            scale_to_apply = st.selectbox(
+                "一次套用到所有數值欄位的縮放規則",
+                list(SCALE_CHOICES.keys()), index=list(SCALE_CHOICES.keys()).index(default_scale),
+                key="partb_apply_scale",
+            )
+            st.caption("套用時只會改變縮放欄，各欄位原本的轉換選擇會保留；之後仍可逐欄調整。")
+            edited = st.data_editor(
+                editor_df, hide_index=True, use_container_width=True,
+                column_config={
+                    "轉換": st.column_config.SelectboxColumn(options=list(TRANSFORM_CHOICES.keys())),
+                    "縮放": st.column_config.SelectboxColumn(options=list(SCALE_CHOICES.keys())),
+                }, disabled=["欄位"], key=editor_key)
+            if st.button("套用此縮放規則到所有數值欄位", key="partb_apply_scale_button"):
+                updated_editor = edited.copy()
+                updated_editor["縮放"] = scale_to_apply
+                st.session_state["partb_editor_base"] = updated_editor
+                st.session_state["partb_editor_revision"] = editor_revision + 1
+                st.rerun()
+
+        if st.button("執行切分與標準化", type="primary"):
+            numeric = {row["欄位"]: {"transform": TRANSFORM_CHOICES[row["轉換"]],
+                                     "scale": SCALE_CHOICES[row["縮放"]]}
+                       for _, row in edited.iterrows()}
+            for col in part_b.classify_columns(raw_df, setup["target"])[0]:
+                numeric.setdefault(col, {"transform": "none", "scale": "zscore"})
+            choices = {
+                "target": setup["target"], "task_type": setup.get("task_type", "classification"),
+                "split_label": split_label, "split_method": split_method,
+                "time_col": time_col, "cutoff": cutoff or None, "imbalance": imbalance,
+                "id_cols": setup["id_cols"], "leakage_cols": setup["leakage_cols"],
+                "numeric": numeric, "categorical": {},
+            }
+            with st.spinner("處理中……"):
+                try:
+                    result = core.run_part_b(raw_df, choices, uploaded.name,
+                                             workspace_id=workspace_id)
+                    st.session_state["partb"] = {
+                        "train": pd.read_csv(result["train_path"]),
+                        "test": pd.read_csv(result["test_path"]),
+                        "choices": choices,
+                        "source_fingerprint": dataframe_fingerprint(raw_df),
+                        "preprocessing": json.loads(
+                            Path(result["params_path"]).read_text(encoding="utf-8")
+                        ),
+                    }
+                    st.session_state["setup"] = dict(setup)
+                    st.success(f"完成：訓練 {result['n_train']:,} 筆、測試 {result['n_test']:,} 筆")
+                    remember_report("partb", result, "Part_b 報告")
+                except Exception as error:
+                    st.error(f"執行失敗：{type(error).__name__}: {error}")
+        # 換頁回來也能看到最近一次的結果（與其他步驟一致）
+        show_remembered("partb")
+
+elif page.startswith("Part 2"):
+    st.title("Part 2 ML 準備度檢查")
+    st.markdown("**注意**：此步驟為可選。結果僅供參考，最終模型選擇請以 Part 3 為準。")
+    if need_data():
+        st.caption(data_source_text())
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True)
+        if st.button("執行檢查", type="primary"):
+            with st.spinner("檢查中……"):
+                result = core.run_part2(raw_df, setup, workspace_id=workspace_id)
+            remember_report("part2", result, "Part 2 報告")
+
+        show_remembered("part2")
+elif page.startswith("Part 3"):
+    st.title("Part 3 模型比較")
+    st.markdown("**注意**：建議使用 Part_b 的切分（測試檔），若無則由程式自行切分。"
+                "參數請依訓練集的表現調整，不要依測試結果挑選。")
+    if need_data():
+        st.caption(data_source_text())
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True, task_options=TASKS)
+        task = setup.get("task_type", "classification")
+        use_partb = False
+        if task != "clustering" and st.session_state.get("partb") is not None:
+            use_partb = st.checkbox("使用 Part_b 的訓練／測試檔（推薦）", value=True)
+        partb_issues = (partb_mismatches(st.session_state["partb"], raw_df,
+                                         setup["target"], task, setup["id_cols"],
+                                         setup["leakage_cols"])
+                        if use_partb else [])
+        if partb_issues:
+            st.error("目前設定與 Part_b 輸出不一致（" + "、".join(partb_issues)
+                     + "）。請重新執行 Part_b，或取消使用 Part_b 切分。")
+        schema = PARAM_SCHEMA_PART3.get(task, {})
+        catalog = part_3.MODEL_CATALOG[task]
+        options = [n for n in schema if n in catalog]
+        if task == "clustering":
+            options = list(catalog)
+        default_models = {"classification": ["隨機森林（分類）", "邏輯迴歸"],
+                          "regression": ["隨機森林（迴歸）", "線性迴歸"],
+                          "clustering": ["K-Means", "階層式分群"]}[task]
+        selected = st.multiselect("要比較的模型", options,
+                                  default=[n for n in default_models if n in options],
+                                  key=f"p3_models_{task}")
+        unavailable = [n for n in selected if not catalog[n]["available"]()]
+        if unavailable:
+            st.warning("以下模型未安裝對應套件，執行時會略過：" + "、".join(unavailable))
+        overrides = {}
+        clustering_params = None
+        cluster_setup_error = False
+        if task == "clustering":
+            st.caption("Target 僅供 ARI／NMI 外部參考，不會作為分群特徵。")
+            if (setup["target"] in raw_df.columns
+                    and not (pd.api.types.is_object_dtype(raw_df[setup["target"]])
+                             or isinstance(raw_df[setup["target"]].dtype, pd.CategoricalDtype)
+                             or pd.api.types.is_bool_dtype(raw_df[setup["target"]]))):
+                st.warning("分群的 Target 欄位需為類別型，僅用於 ARI／NMI 外部驗證。")
+                cluster_setup_error = True
+            usable_cluster_features = [c for c in raw_df.columns if c != setup["target"]
+                                       and c not in setup.get("id_cols", [])
+                                       and c not in setup.get("leakage_cols", [])]
+            if not usable_cluster_features:
+                st.warning("分群至少需要一個非 Target、ID 或 Leakage 欄位。")
+                cluster_setup_error = True
+            cluster_count = st.number_input("K-Means／階層式分群群數", min_value=2,
+                                            max_value=max(2, min(50, len(raw_df))),
+                                            value=min(3, max(2, len(raw_df))),
+                                            step=1, key="p3_cluster_count")
+            dbscan_eps = st.number_input("DBSCAN eps", min_value=0.001, value=0.5,
+                                         step=0.1, key="p3_dbscan_eps")
+            dbscan_min = st.number_input("DBSCAN min_samples", min_value=2, value=5,
+                                         step=1, key="p3_dbscan_min_samples")
+            clustering_params = {"n_clusters": int(cluster_count), "eps": float(dbscan_eps),
+                                 "min_samples": int(dbscan_min)}
+        with st.expander("模型參數（可選；預設值通常已足夠）"):
+            st.caption("調整後只套用於本次比較。請依訓練集的結果決定，不要依測試結果挑選。")
+            for name in selected:
+                st.markdown(f"**{name}**")
+                params = {spec["name"]: p3_param_input(task, name, spec)
+                          for spec in schema.get(name, [])}
+                overrides[name] = {"params": params}
+        rows3 = len(st.session_state["partb"]["train"]) if use_partb else len(raw_df)
+        slow_warning(rows3, selected)
+        if job_busy():
+            st.caption("目前有任務在背景執行，完成後才能開始新的比較。")
+        if st.button("執行模型比較", type="primary",
+                     disabled=job_busy() or bool(partb_issues) or cluster_setup_error) and selected:
+            if task == "clustering":
+                df_train, df_test = raw_df, None
+            elif use_partb:
+                df_train = st.session_state["partb"]["train"]
+                df_test = st.session_state["partb"]["test"]
+            else:
+                df_train, df_test = raw_df, None
+            run_setup = dict(setup, models=selected, split_type="random", time_col=None)
+            start_job("part3", "Part 3 報告", core.run_part3, df_train, run_setup,
+                      df_test=df_test, overrides=overrides,
+                      workspace_id=workspace_id, clustering_params=clustering_params)
+        job_panel("part3")
+        show_remembered("part3")
+
+elif page.startswith("Part 4"):
+    st.title("Part 4 正式訓練")
+    st.markdown("**注意**：請使用 Part_b 輸出的訓練檔與測試檔，或上傳同格式的訓練／測試資料。"
+                "測試集只用來最後評估，請勿用於挑選模型。")
+    use_partb4 = False
+    if st.session_state.get("partb") is not None:
+        use_partb4 = st.checkbox("使用 Part_b 的訓練／測試檔（推薦）", value=True, key="p4_use_partb")
+    if not use_partb4:
+        train_file = st.file_uploader("訓練檔（*_train_std）", type=SUPPORTED_DATA_EXTENSIONS, key="p4_train")
+        test_file = st.file_uploader("測試檔（*_test_std）", type=SUPPORTED_DATA_EXTENSIONS, key="p4_test")
+    if use_partb4:
+        st.caption("本頁使用資料：Part_b 產生的訓練檔與測試檔（同一次工作階段）")
+        tr = st.session_state["partb"]["train"]
+        te = st.session_state["partb"]["test"]
+    elif train_file and test_file:
+        st.caption(f"本頁使用資料：{train_file.name}（訓練）、{test_file.name}（測試）")
+        tr = read_uploaded_data(train_file)
+        te = read_uploaded_data(test_file)
+    if use_partb4 or (train_file and test_file):
+        task_label = st.radio("任務類型", list(SUPERVISED_TASKS.keys()), horizontal=True, key="p4_task")
+        task = SUPERVISED_TASKS[task_label]
+        target = st.selectbox("Target（Y）欄位", list(tr.columns), key="p4_target")
+        partb4_issues = []
+        if use_partb4:
+            partb4_issues = partb_mismatches(
+                st.session_state["partb"], raw_df, target, task,
+                st.session_state.get("setup", {}).get("id_cols", []),
+                st.session_state.get("setup", {}).get("leakage_cols", []),
+            )
+            if partb4_issues:
+                st.error("目前設定與 Part_b 輸出不一致（" + "、".join(partb4_issues)
+                         + "）。請回 Part_b 重新產生切分資料，或改用自行上傳的訓練／測試檔。")
+            time_col = st.session_state["partb"]["choices"].get("time_col")
+            excluded_features = [time_col] if time_col in tr.columns else []
+            if excluded_features:
+                st.caption(f"依 Part_b 設定，時間切分欄位「{time_col}」不會作為模型特徵。")
+        else:
+            excluded_features = st.multiselect(
+                "不納入模型的欄位（例如 ID、日期或疑似 Leakage）",
+                [c for c in tr.columns if c != target], key="p4_excluded_features",
+            )
+        feature_pool = [c for c in tr.columns
+                        if c != target and c not in excluded_features]
+        numeric_features = [c for c in tr.columns
+                            if c in feature_pool and pd.api.types.is_numeric_dtype(tr[c])
+                            and not pd.api.types.is_bool_dtype(tr[c])]
+        categorical_features = [c for c in feature_pool if c not in numeric_features]
+        usable_features = numeric_features + categorical_features
+        if categorical_features:
+            st.info(f"Part 4 會使用 {len(numeric_features)} 個數值欄位與 "
+                    f"{len(categorical_features)} 個類別／文字欄位；類別欄位會在訓練 Pipeline 中編碼。")
+        if not usable_features:
+            st.error("目前沒有可用的特徵欄位，請確認訓練資料除了 Target 外還有可用欄位。")
+        if task == "regression":
+            options = ["DNN (MLP)", "Decision Tree", "Random Forest", "ExtraTrees", "AdaBoost", "Gradient Boosting"]
+        else:
+            options = ["Logistic Regression", "Decision Tree (entropy)", "Random Forest", "ExtraTrees",
+                       "AdaBoost", "Gradient Boosting (GBDT)", "SVC", "KNN", "Gaussian Naive Bayes", "DNN (MLP)"]
+        selected = st.multiselect("要訓練的模型", options, default=options[:2])
+        schema4 = PARAM_SCHEMA_REGRESSION if task == "regression" else PARAM_SCHEMA_CLASSIFICATION
+        overrides4 = {}
+        shown4 = [n for n in selected if n in schema4]
+        if shown4:
+            with st.expander("模型參數（可選；未修改的參數沿用程式預設）"):
+                st.caption("調整後只套用於本次訓練。請依訓練集的結果決定，不要依測試結果挑選。")
+                for name in shown4:
+                    st.markdown(f"**{name}**")
+                    changed = {}
+                    for spec in schema4[name]:
+                        value = p3_param_input(task, name, spec)
+                        if value != spec["default"]:
+                            changed[spec["name"]] = value
+                    if changed:
+                        overrides4[name] = {"params": changed}
+        use_grid = st.checkbox("GridSearchCV 調參（交叉驗證最多 5 折，較慢）")
+        slow_warning(len(tr), selected)
+        confirm4 = True
+        if use_grid:
+            cv_folds = grid_cv_folds(task, tr[target].dropna())
+            if cv_folds < 2:
+                if task == "classification":
+                    st.error("GridSearchCV 至少需要每個類別有 2 筆訓練資料。請增加資料或取消調參。")
+                else:
+                    st.error("迴歸 GridSearchCV 至少需要 2 筆訓練資料。請增加資料或取消調參。")
+                confirm4 = False
+            elif task == "classification" and cv_folds < 5:
+                st.info(f"最少類別有 {cv_folds} 筆訓練資料，GridSearchCV 將使用 {cv_folds} 折。")
+            elif task == "regression" and cv_folds < 5:
+                st.info(f"訓練資料有 {cv_folds} 筆，GridSearchCV 將使用 {cv_folds} 折。")
+            fits4 = grid_fit_count(task, selected, cv_folds)
+            if fits4 > GRID_CONFIRM_FITS:
+                st.warning(f"GridSearchCV 預計要訓練約 {fits4:,} 次模型（每組參數 {cv_folds} 折），可能需要很久。")
+                confirm4 = st.checkbox("我了解可能很久，仍要執行", key="p4_confirm")
+        if job_busy():
+            st.caption("目前有任務在背景執行，完成後才能開始新的訓練。")
+        if st.button("開始訓練", type="primary",
+                     disabled=job_busy() or not confirm4 or not usable_features
+                     or bool(partb4_issues)) and selected:
+            start_job("part4", "Part 4 報告", core.run_part4, tr, te, target, task, selected,
+                      use_grid=use_grid, overrides=overrides4 or None,
+                      preprocessing=(st.session_state["partb"].get("preprocessing")
+                                     if use_partb4 else None),
+                      user_excluded=excluded_features,
+                      workspace_id=workspace_id)
+    else:
+        st.info("請上傳訓練檔與測試檔。")
+    job_panel("part4")
+    show_remembered("part4")
+    part4_result = st.session_state.get("results", {}).get("part4", {}).get("result", {})
+    part4_output_dir = part4_result.get("output_dir")
+    model_dir = Path(part4_output_dir) / "model" if part4_output_dir else None
+    if model_dir is not None and model_dir.is_dir():
+        model_files = sorted(model_dir.glob("*.joblib"))
+        if model_files:
+            st.markdown("#### 已訓練模型下載")
+            st.caption("模型檔包含已訓練的 Pipeline；可在 Python 使用 core.predict_new_data()，"
+                       "或到左側「新資料預測」頁上傳資料並產生預測。")
+            for model_file in model_files:
+                st.download_button(
+                    f"下載 {model_file.stem}", model_file.read_bytes(),
+                    file_name=model_file.name, mime="application/octet-stream",
+                    key=f"download_model_{model_file.resolve()}",
+                )
+
+elif page.startswith("Part 5"):
+    st.title("Part 5 決策樹")
+    st.markdown("**注意**：決策樹規則是資料中的關聯，不代表因果；準確率僅供參考。"
+                "深度只在訓練集的驗證部分選擇，測試集只做最後評估。")
+    if need_data():
+        st.caption(data_source_text())
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True)
+        kind5 = "regression" if setup.get("task_type") == "regression" else "classification"
+        tree_overrides = {}
+        with st.expander("樹的參數（可選；未修改沿用預設。深度由驗證集自動選定，不在此設定）"):
+            for spec in PARAM_SCHEMA_PART5[kind5]:
+                value = p3_param_input(kind5, "DecisionTree", spec)
+                if value != spec["default"]:
+                    tree_overrides[spec["name"]] = value
+        if job_busy():
+            st.caption("目前有任務在背景執行，完成後才能開始新的分析。")
+        if st.button("執行決策樹", type="primary", disabled=job_busy()):
+            run_setup = dict(setup, time_col=None)
+            start_job("part5", "Part 5 報告", core.run_part5, raw_df, run_setup,
+                      tree_params=tree_overrides or None,
+                      workspace_id=workspace_id)
+        job_panel("part5")
+        show_remembered("part5")
+
+elif page == HISTORY_PAGE:
+    st.title("歷史報告庫")
+    st.caption(f"共找到 {len(history_reports)} 份報告；檔案保存在專案的 outputs 資料夾。")
+    selected_report = st.session_state.get("history_report_to_view")
+    if not selected_report:
+        st.info("請從左側「歷史報告庫」選擇報告，再按「開啟所選報告」。")
+    else:
+        report_path = Path(selected_report)
+        if not report_path.is_file():
+            st.error("找不到這份報告檔案；它可能已被移動或刪除。請重新整理左側報告清單。")
+        else:
+            relative_path = report_path.relative_to(OUTPUTS_ROOT)
+            st.caption(f"報告來源：{relative_path}")
+            report_text = report_path.read_text(encoding="utf-8", errors="replace")
+            st.download_button(
+                "下載此報告", report_path.read_bytes(),
+                file_name=report_path.name, mime="text/plain",
+                key=f"download_history_{report_path.resolve()}",
+            )
+            st.markdown(to_md(report_text))
+
+elif page == "新資料預測":
+    st.title("新資料預測")
+    st.markdown("選擇 Part 4 已訓練並保存的模型，再上傳新資料產生預測。"
+                "預測資料需包含模型訓練時使用的欄位；未知類別會依模型前處理規則處理。")
+    saved_models = discover_saved_models()
+    if not saved_models:
+        st.info("目前在 outputs 資料夾找不到模型。請先在 Part 4 訓練並保存模型。")
+    else:
+        model_paths = [item["path"] for item in saved_models]
+        model_labels = {item["path"]: item["label"] for item in saved_models}
+        if st.session_state.get("prediction_model_path") not in set(model_paths):
+            st.session_state.pop("prediction_model_path", None)
+        selected_model = st.selectbox(
+            "已保存模型", model_paths,
+            format_func=lambda path: model_labels[path], key="prediction_model_path",
+        )
+        prediction_file = st.file_uploader(
+            "新資料檔", type=SUPPORTED_DATA_EXTENSIONS, key="prediction_new_data",
+        )
+        prediction_df = None
+        if prediction_file is not None:
+            try:
+                prediction_df = read_uploaded_data(prediction_file)
+                st.caption(f"資料列數 {len(prediction_df):,}；欄數 {prediction_df.shape[1]:,}")
+                st.dataframe(prediction_df.head(10), use_container_width=True)
+            except Exception as error:
+                st.error(f"新資料讀取失敗：{type(error).__name__}: {error}")
+
+        if st.button("產生預測", type="primary", disabled=prediction_df is None):
+            try:
+                artifact = joblib.load(selected_model)
+                predicted = core.predict_new_data(artifact, prediction_df)
+                prediction_result = prediction_df.copy()
+                prediction_column = "預測值"
+                suffix = 2
+                while prediction_column in prediction_result.columns:
+                    prediction_column = f"預測值_{suffix}"
+                    suffix += 1
+                prediction_result[prediction_column] = predicted.iloc[:, 0].to_numpy()
+
+                data_fingerprint = hashlib.sha256(prediction_file.getvalue()).hexdigest()[:12]
+                prediction_workspace = f"{Path(prediction_file.name).stem}_{data_fingerprint}"
+                output_path = core.new_persistent_output_dir("prediction", prediction_workspace)
+                csv_path = output_path / "predictions.csv"
+                prediction_result.to_csv(csv_path, index=False, encoding="utf-8-sig")
+                target = artifact.get("target", "未記錄") if isinstance(artifact, dict) else "未記錄"
+                report_text = (
+                    "新資料預測報告\n"
+                    f"模型檔：{selected_model}\n"
+                    f"Target：{target}\n"
+                    f"新資料：{prediction_file.name}\n"
+                    f"預測筆數：{len(prediction_result):,}\n"
+                    f"預測欄位：{prediction_column}\n"
+                    f"預測結果：{csv_path.name}\n"
+                )
+                (output_path / "report.txt").write_text(report_text, encoding="utf-8")
+                st.session_state["prediction_result"] = {
+                    "report_text": report_text,
+                    "output_dir": str(output_path),
+                    "csv_path": str(csv_path),
+                    "model_path": selected_model,
+                    "data_fingerprint": data_fingerprint,
+                }
+            except Exception as error:
+                st.error(f"預測失敗：{type(error).__name__}: {error}")
+
+        prediction_saved = st.session_state.get("prediction_result")
+        current_data_fingerprint = (hashlib.sha256(prediction_file.getvalue()).hexdigest()[:12]
+                                    if prediction_file is not None else None)
+        if (prediction_saved
+                and (prediction_saved.get("model_path") != selected_model
+                     or prediction_saved.get("data_fingerprint") != current_data_fingerprint)):
+            prediction_saved = None
+        if prediction_saved:
+            st.dataframe(pd.read_csv(prediction_saved["csv_path"]), use_container_width=True)
+            st.download_button(
+                "下載預測結果（CSV）", Path(prediction_saved["csv_path"]).read_bytes(),
+                file_name="predictions.csv", mime="text/csv",
+                key=f"download_predictions_{prediction_saved['csv_path']}",
+            )
+            show_report(prediction_saved, "本次預測報告")
+
+with st.sidebar:
+    st.divider()
+    manual_button("manual_side")
+_persist_workspace(workspace_id)

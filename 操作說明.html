@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>資料分析工具 操作說明</title>
+<style>body{font-family:'Microsoft JhengHei','PingFang TC',sans-serif;max-width:960px;margin:28px auto;padding:0 18px;line-height:1.75;color:#222}
+h1{border-bottom:3px solid #444;padding-bottom:6px}h2{margin-top:36px;border-bottom:1px solid #bbb;padding-bottom:4px}
+table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #ccc;padding:7px 10px;text-align:left;vertical-align:top}
+th{background:#f2f2f2}code{background:#f4f4f4;padding:1px 5px;border-radius:4px}
+pre{background:#f4f4f4;padding:12px;border-radius:6px;overflow-x:auto}pre code{background:none;padding:0}
+blockquote{border-left:4px solid #6aa3d9;background:#f5f9fd;margin:12px 0;padding:6px 14px;color:#333}
+@media (max-width:640px){body{margin:12px auto;padding:0 12px}}</style>
+</head>
+<body>
+<h1>資料分析工具 操作說明（網頁版）</h1>
+<p>本工具用來逐步檢查資料、清洗、切分標準化，並比較模型。建議依照「首頁」的流程由前往後操作。</p>
+<hr />
+<h2>一、啟動</h2>
+<p>依賴鎖定使用 Python 3.12。第一次使用前，Windows 執行 <code>py -3.12 -m venv .venv</code>，再執行 <code>.venv\Scripts\python.exe -m pip install -r requirements.txt</code>；Mac 執行 <code>python3.12 -m venv .venv</code>，再執行 <code>.venv/bin/python -m pip install -r requirements.txt</code>。其他 Python 版本會被啟動檔拒絕。</p>
+<p>XGBoost／LightGBM 為選用模型，可用同一虛擬環境安裝 <code>requirements-optional-models.txt</code>。macOS 使用 LightGBM 前需安裝 OpenMP：<code>brew install libomp</code>。</p>
+<p><strong>Windows</strong>：雙擊 <code>start_analysis.bat</code>。</p>
+<p><strong>Mac</strong>：
+1. 第一次使用，打開「終端機」，切換到程式資料夾後執行一次：
+   <code>chmod +x start_analysis.command
+   xattr -d com.apple.quarantine start_analysis.command</code>
+   （<code>xattr</code> 那行若提示找不到屬性，可忽略。）
+2. 之後雙擊 <code>start_analysis.command</code>。</p>
+<p>啟動後約 5 秒，瀏覽器會自動開啟 <code>http://localhost:8501</code>。要停止程式，關閉黑色（或終端機）視窗即可。</p>
+<blockquote>
+<p>若瀏覽器沒有自動開啟，請手動輸入 <code>http://localhost:8501</code>。
+若出現「port 8501 已被佔用」，代表舊的程式還在執行，請先關掉舊視窗再重新啟動（Mac 的啟動檔會自動處理）。</p>
+</blockquote>
+<hr />
+<h2>二、畫面說明</h2>
+<p>左側欄由上到下：</p>
+<ol>
+<li><strong>文字大小</strong>：標準／大／特大，只影響內文與表格字體。</li>
+<li><strong>資料來源</strong>：上傳 CSV、XLSX、XLS、JSON、Parquet，或選擇已保存於程式工作區的資料。新上傳檔會保存至 <code>outputs/web/</code>，所有步驟共用目前選取的資料。</li>
+<li><strong>目前資料來源</strong>：顯示目前各步驟使用的是原始檔，還是 Part_a 清洗後的資料，以及列數、欄數。</li>
+<li><strong>步驟選單</strong>：首頁、Part 1、Part_a、Part 2、Part_b、Part 3、Part 4、Part 5、歷史報告庫、新資料預測。選單下方的小字是該頁的用途說明。</li>
+</ol>
+<p>每一頁上方都會顯示「本頁使用資料：……」，確認目前使用的是哪一份資料。</p>
+<hr />
+<h2>三、建議流程</h2>
+<table>
+<thead>
+<tr>
+<th>順序</th>
+<th>步驟</th>
+<th>目的</th>
+<th>是否必要</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Part 1 資料品質診斷</td>
+<td>了解資料結構與問題，決定後續處理</td>
+<td>建議</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Part_a 資料清洗</td>
+<td>依 Part 1 的提醒逐題處理</td>
+<td>視資料而定</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Part 2 ML 準備度檢查</td>
+<td>判斷資料是否適合機器學習</td>
+<td>可選</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Part_b 切分與標準化</td>
+<td>產生訓練檔與測試檔</td>
+<td>建議</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Part 3 模型比較</td>
+<td>比較多個模型</td>
+<td>建議</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Part 4 正式訓練</td>
+<td>選定模型後正式訓練</td>
+<td>建議</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Part 5 決策樹</td>
+<td>產出可解讀的規則</td>
+<td>可選</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>四、各步驟操作</h2>
+<h3>共用設定（Target、任務類型、ID、Leakage）</h3>
+<p>Part 2、Part_b、Part 3、Part 5 頁面上方都有這組設定：</p>
+<ul>
+<li><strong>Target（Y）欄位</strong>：要預測的欄位。<strong>完成 Part_a 清洗時，這裡會自動改成 Part_a 使用的 Target</strong>，之後的步驟不必再手動改。</li>
+<li><strong>任務類型</strong>：分類（classification）、迴歸（regression）或分群（clustering）。分群只出現在 Part 3；Part_b、Part 4、Part 5 支援分類／迴歸。</li>
+<li><strong>ID 欄位</strong>：編號類欄位，不作為特徵。</li>
+<li><strong>疑似 Leakage 欄位</strong>：會「洩漏答案」的欄位（例如結果本身的衍生欄位），不作為特徵。</li>
+</ul>
+<p>按「儲存為共用設定」後，之後的步驟會沿用這組設定。Part_b 執行時也會自動儲存。</p>
+<blockquote>
+<p>若不同步驟的 Target 不一致，頁面上會出現黃色提醒，請確認後再繼續。</p>
+</blockquote>
+<h3>Part 1 資料品質診斷</h3>
+<ol>
+<li>上傳資料後，<strong>右側會立即顯示「建議與提醒」</strong>（不用按按鈕）。內容包括：疑似缺失標記、前後空白、文字形式的數字、疑似日期、重複列、缺失、離群值、偏態、高度相關的欄位、類別比例差距大的欄位、高基數類別等，並給出建議的下一步。</li>
+<li>頁面上方可選擇要診斷哪一份資料：
+   - 原始檔
+   - Part_a 清洗後（做過 Part_a 才會出現）
+   - Part_b 訓練集（標準化後）（做過 Part_b 才會出現）</li>
+<li>按「執行完整診斷」，左側會產生完整報告，包括各表格與熱力圖。</li>
+<li>報告下方可以<strong>按「在新視窗開啟報告」</strong>，每按一次開一個新分頁。分頁標題會標示資料來源與時間，方便區分不同資料的報告。也可以下載 HTML 檔，用瀏覽器打開。</li>
+<li>用不同資料各跑一次後，頁面底部會出現<strong>前後比較表</strong>，方便看清洗或標準化前後的差異。</li>
+<li>報告中的表格可以用「下載表格 CSV」按鈕下載，Excel 可直接打開。</li>
+</ol>
+<blockquote>
+<p>右側建議面板會固定在畫面右側，捲動左邊報告時不會跑掉；面板內容太長時可在面板內捲動。</p>
+</blockquote>
+<h3>Part_a 資料清洗</h3>
+<ol>
+<li>選擇 Target 欄位，按「開始逐題清洗」。</li>
+<li>系統會一題一題詢問，每題上方顯示 <strong>「Part 1 對此欄的發現」</strong>，例如缺失比例、疑似缺失標記、偏態、離群值筆數。</li>
+<li>依題型作答後，按「送出此題」：
+   - 多選題：勾選要處理的項目（可以不選）。
+   - 是非題：選「是」或「否」。
+   - 單選題：選一種處理方式。
+   - <strong>重複 ID 題</strong>：系統會列出各欄位的唯一值比例，並<strong>預設勾選建議的 ID 欄位</strong>（例如 <code>record_id</code>）。直接按「送出此題」即可採用建議；想增減欄位，直接在選單中調整。若沒有明顯的 ID，就不會有預設勾選，可以不選。</li>
+<li>全部答完後，頁面顯示清洗紀錄與前後摘要，可下載：
+   - <strong>清洗後資料（CSV）</strong>
+   - <strong>清理紀錄（TXT）</strong></li>
+<li>清洗後資料若只剩原始列數的一半以下，頁面會出現紅色警告，請檢查刪除步驟是否正確。</li>
+<li>頁面下方有勾選框「後續步驟改用清洗後的資料（推薦）」：
+   - <strong>不勾選</strong>：維持原始檔。
+   - <strong>勾選</strong>：之後的頁面都會使用清洗後資料。</li>
+</ol>
+<blockquote>
+<p>清洗不會覆蓋原始檔，結果只會另存。要重做時按「重新開始清洗」。</p>
+</blockquote>
+<h3>Part 2 ML 準備度檢查</h3>
+<ol>
+<li>設定共用設定（Target、任務類型、ID、Leakage）。</li>
+<li>按「執行檢查」，產生報告，包括目標欄位狀況、特徵狀況、建議的模型方向。</li>
+<li>報告會保留在頁面上，切換到其他頁面再回來仍可看到，也可以按「在新視窗開啟報告」。</li>
+</ol>
+<blockquote>
+<p>此步驟為可選，結果僅供參考，最終模型選擇以 Part 3 為準。</p>
+</blockquote>
+<h3>Part_b 切分與標準化</h3>
+<ol>
+<li>設定共用設定。</li>
+<li>選擇：
+   - <strong>切分比例</strong>：8:2 或 7:3。
+   - <strong>切分方式</strong>：隨機（分層）、依時間比例（不切斷同一時間點）、依時間截止點。<ul>
+<li>依時間切分時，需選擇時間欄位；依截止點時，還需輸入截止點。若切分失敗，錯誤訊息會列出截止點與各集的筆數、時間範圍，方便調整。</li>
+<li><strong>類別不平衡處理</strong>（分類任務）：不處理、隨機過採樣、隨機欠採樣。只作用於訓練集。</li>
+</ul>
+</li>
+<li>在左側的表格設定每個數值欄位的 <strong>轉換</strong> 與 <strong>縮放</strong>：
+   - <strong>轉換欄已依偏態預填建議值</strong>（例如偏態明顯時預填「取自然對數 ln」）。可自行改成其他方式。
+   - 縮放預設為 Z 分數，可依使用的模型改選。</li>
+<li>右側會列出每個數值欄位的偏態、建議轉換、離群值與數量級提醒，以及類別不平衡提醒。</li>
+<li>按「執行切分與標準化」，完成後可下載訓練檔與測試檔（CSV）。結果會保留在頁面上，切換頁面後回來仍可看到。</li>
+</ol>
+<blockquote>
+<p>轉換與縮放參數只用訓練集計算，測試集只套用同樣的參數。
+Part_b 的結果會被 Part 3、Part 4 使用，請確認設定後再執行。</p>
+</blockquote>
+<h3>Part 3 模型比較</h3>
+<ol>
+<li>若已執行過 Part_b，頁面上會出現「使用 Part_b 的訓練／測試檔（推薦）」勾選框，建議保持勾選。</li>
+<li>勾選要比較的模型。預設為分類：隨機森林、邏輯迴歸；迴歸：隨機森林、線性迴歸。可選的模型包括決策樹（分類與迴歸，深度預設 5）、Ridge 與 Lasso（迴歸，有正則化，Lasso 可看出被留下的特徵）。</li>
+<li><strong>模型參數</strong>（可選）：展開「模型參數」，依模型調整。例如隨機森林的樹數量、最大深度、分裂準則；DNN 的隱藏層結構、學習率、正則化強度。<strong>不調整時使用預設值</strong>。調整後只套用於本次比較。</li>
+<li>按「執行模型比較」。</li>
+</ol>
+<blockquote>
+<p>參數應依訓練集的交叉驗證結果選定，不要依測試集結果挑選，否則測試結果會偏樂觀。</p>
+</blockquote>
+<h3>Part 4 正式訓練</h3>
+<ol>
+<li>若已執行過 Part_b，頁面上會出現「使用 Part_b 的訓練／測試檔（推薦）」勾選框，預設勾選，不需要重新上傳。
+   - 若沒有 Part_b 的結果，或要使用其他檔案，取消勾選後，上傳 <code>*_train_std.csv</code> 與 <code>*_test_std.csv</code>。</li>
+<li>選擇任務類型與 Target 欄位。</li>
+<li>勾選要訓練的模型（可多選）。</li>
+<li><strong>模型參數</strong>（可選）：展開後依模型調整，未修改的參數沿用程式預設。</li>
+<li>需要自動調參時，勾選「GridSearchCV 調參（5 折交叉驗證，較慢）」。每個模型會在預設的搜尋範圍內找最佳參數。
+   - 預計訓練次數超過 150 次時，系統會先顯示警告，需勾選「我了解可能很久，仍要執行」才能開始。</li>
+<li>按「開始訓練」。</li>
+</ol>
+<blockquote>
+<p>測試集只用來最後評估，請勿用測試結果反覆挑選模型。</p>
+</blockquote>
+<h3>Part 5 決策樹</h3>
+<ol>
+<li>設定共用設定。</li>
+<li><strong>樹的參數</strong>（可選）：展開後可調整分裂準則、分裂所需最少樣本數、葉節點最少樣本數、後置修剪強度。未修改沿用預設。<strong>樹的深度由驗證集自動選定，不需手動設定</strong>。</li>
+<li>按「執行決策樹」，產生決策規則與圖表。</li>
+</ol>
+<blockquote>
+<p>決策樹規則是資料中的關聯，不代表因果。深度只在訓練集的驗證部分選擇，測試集只做最後評估。</p>
+</blockquote>
+<hr />
+<h2>五、長時間任務（Part 3、Part 4）</h2>
+<ul>
+<li><strong>背景執行</strong>：按下執行後，任務在背景跑。<strong>切換到其他頁面不會中斷</strong>，回到該頁按「重新整理狀態」即可看到進度與結果。</li>
+<li><strong>進度條</strong>：顯示「已完成步數／總步數」與目前正在跑的模型。下方會顯示「距上一步幾秒」。</li>
+<li>這個秒數持續變大、很久沒有更新，才可能是卡住。</li>
+<li>GridSearch 或神經網路（DNN）等模型在單一模型內部不會更新進度，這段時間秒數變大是正常的。</li>
+<li><strong>一次只能跑一個任務</strong>：任務執行中，其他任務的按鈕會停用，等它完成再開始。</li>
+<li><strong>事先提醒</strong>：資料量大，或含 SVC／SVR／DNN 時，執行前會出現警告，提醒可能要花較長時間。</li>
+<li><strong>中途停止</strong>：目前沒有取消按鈕。若要停止，需關閉程式視窗再重新啟動，正在跑的任務會被中斷。</li>
+</ul>
+<hr />
+<h2>六、輸出與保存</h2>
+<ul>
+<li>網頁版每次分析的報告、表格、圖表與模型會永久保存於程式資料夾的 <code>outputs/web/</code>，頁面提供完整成果 ZIP 下載。</li>
+<li>命令列版（<code>part_1.py</code> 等）的輸出會存在 <code>outputs/&lt;資料名&gt;/&lt;步驟&gt;/</code> 資料夾中，表格會放在該資料夾的 <code>tables/</code> 子資料夾。</li>
+<li>來源資料與工作狀態會保存在 <code>outputs/web/</code>。重新整理或重啟後可從左側選回來源資料，恢復已完成的設定與結果；Part_a 問答會接續已送出的答案。尚未送出的題目選項可能無法保留。</li>
+</ul>
+<hr />
+<h2>七、注意事項</h2>
+<ol>
+<li><strong>偵測結果只是提示</strong>，不等於資料一定有錯。請依欄位的實際意義判斷。</li>
+<li><strong>測試集不可用來挑選模型或參數</strong>，否則結果會偏樂觀。</li>
+<li><strong>ID 與 Leakage 欄位</strong>請在共用設定中排除，避免模型「作弊」。</li>
+<li>清洗與標準化都會改變資料，建議每做一步就用 Part 1 重新檢查，並用「前後比較」確認效果。</li>
+<li>報告中的表格是 Markdown 格式，若在記事本打開會看到 <code>|</code> 分隔的文字，屬正常現象。</li>
+</ol>
+<hr />
+<h2>八、常見問題</h2>
+<table>
+<thead>
+<tr>
+<th>狀況</th>
+<th>處理方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>字太小</td>
+<td>左側最上方選「大」或「特大」。</td>
+</tr>
+<tr>
+<td>按「在新視窗開啟報告」沒有反應</td>
+<td>瀏覽器可能擋掉了彈出視窗，請允許本網站開啟彈出視窗後再按一次。</td>
+</tr>
+<tr>
+<td>右側建議沒有出現</td>
+<td>請先上傳資料。</td>
+</tr>
+<tr>
+<td>頁面顯示的不是最新版本</td>
+<td>關閉舊的黑色視窗，重新啟動程式，並重新整理瀏覽器（Ctrl+F5 或 Cmd+Shift+R）。</td>
+</tr>
+<tr>
+<td>Mac 雙擊沒反應或跳出安全提示</td>
+<td>依「一、啟動」的 <code>chmod</code> 與 <code>xattr</code> 步驟執行一次；或到「系統設定 → 隱私權與安全性」按「仍要打開」。</td>
+</tr>
+<tr>
+<td>出現 port 8501 相關錯誤</td>
+<td>關閉所有舊的程式視窗後重新啟動。</td>
+</tr>
+<tr>
+<td>切換資料後結果不對</td>
+<td>確認左側「目前資料來源」與頁面上方「本頁使用資料」是否正確。</td>
+</tr>
+<tr>
+<td>進度條不動、任務好像卡住</td>
+<td>看「距上一步」秒數。GridSearch、DNN、SVC 等較慢的模型，長時間不更新是正常的。若秒數很久都沒有改變，且 Streamlit 終端機出現紅色錯誤，請把錯誤訊息傳給開發者。</td>
+</tr>
+<tr>
+<td>按執行時出現「有任務在背景執行」</td>
+<td>等目前任務完成（進度條到底或顯示完成），或關閉程式重新啟動。</td>
+</tr>
+<tr>
+<td>重新整理後結果不見了</td>
+<td>在左側「資料來源」切換到「選擇已保存資料」，再選取先前使用的檔案。</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
