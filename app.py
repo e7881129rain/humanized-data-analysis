@@ -598,9 +598,6 @@ def ensure_output_archive(output_dir):
 
 def show_report(result, title="報告"):
     st.subheader(title)
-    st.markdown(to_md(result["report_text"]))
-    for img in result.get("images", []):
-        st.image(img)
     out_dir = result.get("output_dir")
     tables_dir = Path(out_dir) / "tables" if out_dir else None
     if out_dir and Path(out_dir).is_dir():
@@ -622,6 +619,9 @@ def show_report(result, title="報告"):
                     st.download_button(csv_file.stem, csv_file.read_bytes(),
                                        file_name=csv_file.name, mime="text/csv",
                                        key=f"dl_{csv_file}")
+    st.markdown(to_md(result["report_text"]))
+    for img in result.get("images", []):
+        st.image(img)
 
 
 def render_hints(items, title="建議與提醒"):
@@ -720,7 +720,6 @@ def _pa_show_result(pa):
     if before_n and len(work) / before_n < 0.5:
         st.error(f"清洗後只剩 {len(work):,} 列（原始 {before_n:,} 列，剩 {len(work) / before_n:.0%}）。"
                  "請檢查下方清理紀錄中的刪除步驟是否正確，必要時重新清洗。")
-    st.markdown(to_md(rep.text()))
     stem = Path(pa["source"]).stem
     st.download_button("下載清洗後資料（CSV）", work.to_csv(index=False).encode("utf-8-sig"),
                        file_name=f"{stem}_cleaned.csv", mime="text/csv")
@@ -731,6 +730,7 @@ def _pa_show_result(pa):
     st.download_button("下載本次完整成果（ZIP）", archive_path.read_bytes(),
                        file_name=archive_path.name, mime="application/zip",
                        key=f"download_archive_{output_path.resolve()}")
+    st.markdown(to_md(rep.text()))
     st.session_state["cleaned_df"] = work
     st.session_state["cleaned_target"] = pa["target"]
     # 共用 Target 跟著 Part_a 的設定走，後續步驟不必再手動改
@@ -1412,7 +1412,6 @@ elif page.startswith("Part 4"):
     else:
         st.info("請上傳訓練檔與測試檔。")
     job_panel("part4")
-    show_remembered("part4")
     part4_result = st.session_state.get("results", {}).get("part4", {}).get("result", {})
     part4_output_dir = part4_result.get("output_dir")
     model_dir = Path(part4_output_dir) / "model" if part4_output_dir else None
@@ -1428,6 +1427,7 @@ elif page.startswith("Part 4"):
                     file_name=model_file.name, mime="application/octet-stream",
                     key=f"download_model_{model_file.resolve()}",
                 )
+    show_remembered("part4")
 
 elif page.startswith("Part 5"):
     st.title("Part 5 決策樹")
