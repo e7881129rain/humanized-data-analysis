@@ -188,10 +188,16 @@ def _restore_workspace(workspace_id):
         }
     saved_partb = saved.get("partb", {})
     if saved_partb:
-        train_path, test_path = Path(saved_partb.get("train_path", "")), Path(saved_partb.get("test_path", ""))
-        if train_path.is_file() and test_path.is_file():
+        train_path = Path(saved_partb.get("train_path", ""))
+        test_path_text = saved_partb.get("test_path")
+        test_path = Path(test_path_text) if test_path_text else None
+        if train_path.is_file():
+            train_df = _read_saved_table(train_path)
             restored["partb"] = {
-                "train": _read_saved_table(train_path), "test": _read_saved_table(test_path),
+                "train": train_df,
+                "test": (_read_saved_table(test_path)
+                         if test_path is not None and test_path.is_file()
+                         else pd.DataFrame(columns=train_df.columns)),
                 "choices": saved_partb.get("choices", {}),
                 "source_fingerprint": saved_partb.get("source_fingerprint"),
                 "preprocessing": saved_partb.get("preprocessing", {}),
@@ -1146,19 +1152,24 @@ elif page.startswith("Part_a"):
 
 elif page.startswith("Part_b"):
     st.title("Part_b 切分與標準化")
-    st.markdown("**注意**：此步驟的訓練檔與測試檔會被 Part 3、Part 4 共用，請謹慎設定。"
-                "縮放與轉換參數只用訓練集擬合。")
+    st.markdown("**注意**：分類與迴歸會輸出訓練檔與測試檔；分群會使用全體資料且不切分。"
+                "縮放與轉換參數會依本次使用的資料擬合。")
     if need_data():
         st.caption(data_source_text())
-        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True)
-        split_label = st.radio("切分比例", list(SPLIT_CHOICES.keys()), horizontal=True)
-        split_method = st.radio("切分方式", ["random", "time_ratio", "time_cutoff"],
-                                format_func=lambda v: {"random": "隨機（分層）",
-                                                       "time_ratio": "依時間比例（不切斷同一時間點）",
-                                                       "time_cutoff": "依時間截止點"}[v],
-                                horizontal=True)
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True, task_options=TASKS)
+        no_split = setup.get("task_type") == "clustering"
+        if no_split:
+            st.info("目前共用任務為分群：資料全數用於分群前處理，不切分訓練集與測試集。")
+            split_label, split_method = "不切分", "none"
+        else:
+            split_label = st.radio("切分比例", list(SPLIT_CHOICES.keys()), horizontal=True)
+            split_method = st.radio("切分方式", ["random", "time_ratio", "time_cutoff"],
+                                    format_func=lambda v: {"random": "隨機（分層）",
+                                                           "time_ratio": "依時間比例（不切斷同一時間點）",
+                                                           "time_cutoff": "依時間截止點"}[v],
+                                    horizontal=True)
         time_col, cutoff = None, None
-        if split_method != "random":
+        if split_method not in ("random", "none"):
             time_col = st.selectbox("時間欄位", [c for c in raw_df.columns if c != setup["target"]])
             if split_method == "time_cutoff":
                 cutoff = st.text_input("截止點（早於此者為訓練，之後為測試）")
@@ -1234,7 +1245,8 @@ elif page.startswith("Part_b"):
                 st.session_state["partb_editor_revision"] = editor_revision + 1
                 st.rerun()
 
-        if st.button("執行切分與標準化", type="primary"):
+        action_label = "執行分群前處理（不切分）" if no_split else "執行切分與標準化"
+        if st.button(action_label, type="primary"):
             numeric = {row["欄位"]: {"transform": TRANSFORM_CHOICES[row["轉換"]],
                                      "scale": SCALE_CHOICES[row["縮放"]]}
                        for _, row in edited.iterrows()}
@@ -1251,9 +1263,13 @@ elif page.startswith("Part_b"):
                 try:
                     result = core.run_part_b(raw_df, choices, uploaded.name,
                                              workspace_id=workspace_id)
+                    train_df = pd.read_csv(result["train_path"])
+                    test_df = (pd.read_csv(result["test_path"])
+                               if result.get("test_path")
+                               else pd.DataFrame(columns=train_df.columns))
                     st.session_state["partb"] = {
-                        "train": pd.read_csv(result["train_path"]),
-                        "test": pd.read_csv(result["test_path"]),
+                        "train": train_df,
+                        "test": test_df,
                         "choices": choices,
                         "source_fingerprint": dataframe_fingerprint(raw_df),
                         "preprocessing": json.loads(
@@ -1261,7 +1277,10 @@ elif page.startswith("Part_b"):
                         ),
                     }
                     st.session_state["setup"] = dict(setup)
-                    st.success(f"完成：訓練 {result['n_train']:,} 筆、測試 {result['n_test']:,} 筆")
+                    if no_split:
+                        st.success(f"完成：分群準備資料 {result['n_train']:,} 筆，未切分。")
+                    else:
+                        st.success(f"完成：訓練 {result['n_train']:,} 筆、測試 {result['n_test']:,} 筆")
                     remember_report("partb", result, "Part_b 報告")
                 except Exception as error:
                     st.error(f"執行失敗：{type(error).__name__}: {error}")

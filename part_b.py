@@ -455,21 +455,24 @@ def numeric_diagnostics(df, numeric, tr_df, te_df):
     return out
 
 
-def render_numeric_summary(diags):
+def render_numeric_summary(diags, no_split=False):
     """數值欄位摘要表與總結提醒（命令列呈現）。"""
     rows, n_suggest = [], 0
     for d in diags:
         info = d["info"]
         if d["suggest_method"] != "none":
             n_suggest += 1
-        raw = d["oor"]["none"]
+        raw = None if no_split else d["oor"]["none"]
         rows.append([d["column"], f"{info['skew']:.2f}", f"{info['min']:.4g}", f"{info['max']:.4g}",
                      f"{info['zeros']:,}", f"{info['negatives']:,}",
                      "-" if d["outliers"] is None else f"{d['outliers']:,}",
                      "-" if raw is None else f"{raw:,}", METHOD_NAME[d["suggest_method"]]])
-    print("\n數值欄位摘要（偏態、離群值與建議，供判斷是否轉換）：")
+    description = ("數值欄位摘要（全體資料偏態、範圍、離群值與建議）："
+                   if no_split else "數值欄位摘要（偏態、離群值與建議，供判斷是否轉換）：")
+    print(f"\n{description}")
     print(format_table(
-        ["欄位", "偏態", "最小", "最大", "0 筆數", "負值筆數", "離群值", "測試超出訓練範圍", "建議轉換"],
+        ["欄位", "偏態", "最小", "最大", "0 筆數", "負值筆數", "離群值",
+         "測試超出訓練範圍（不適用）" if no_split else "測試超出訓練範圍", "建議轉換"],
         rows, ["left", "right", "right", "right", "right", "right", "right", "right", "left"]))
     if n_suggest:
         print(f"有 {n_suggest} 欄偏態明顯，建議考慮轉換。若選「全部不轉換」，之後仍可改用逐欄設定。")
@@ -504,30 +507,37 @@ def interactive_choices(df, preset=None):
     """互動選擇設定；preset 為共用設定（可能只有 target，或完整的 task_type／id_cols／leakage_cols）。"""
     preset = preset or {}
     columns = list(df.columns)
-    if preset.get("target") in columns:
+    task_options = ["分類（classification）", "迴歸（regression）", "分群（clustering）"]
+    if preset.get("task_type") in ("classification", "regression", "clustering"):
+        task_type = preset["task_type"]
+        print(f"任務類型沿用共用設定：{task_type}")
+    else:
+        task = ask_choice("請選擇任務類型（分群不需要 Target，也不切分）：", task_options)
+        task_type = {task_options[0]: "classification", task_options[1]: "regression",
+                     task_options[2]: "clustering"}[task]
+
+    if task_type == "clustering":
+        target = None
+        print("分群不需要 Target；未排除的欄位都會作為分群特徵。")
+    elif preset.get("target") in columns:
         target = preset["target"]
         print(f"Target 沿用共用設定：{target}")
     else:
         target = ask_choice("請選擇 Target（Y）欄位（此欄位不參與任何轉換）：", columns)
 
-    task_options = ["分類（classification）", "迴歸（regression）"]
-    if preset.get("task_type") in ("classification", "regression"):
-        task_type = preset["task_type"]
-        print(f"任務類型沿用共用設定：{task_type}")
-    else:
-        task = ask_choice("請選擇任務類型（分類時切分會依 Target 分層抽樣）：", task_options)
-        task_type = "classification" if task == task_options[0] else "regression"
     if task_type == "classification":
         print("\n提醒：分類任務的輸出只適用於 Part4 分類版，Target 必須是類別型欄位。")
-    else:
+    elif task_type == "regression":
         print("\n提醒：迴歸任務的輸出只適用於 Part4 迴歸版，Target 必須是數值欄位，不可用於分類版。")
 
-    split_label = ask_choice("請選擇訓練與測試的切分比例：", list(SPLIT_OPTIONS.keys()))
-
-    split_lbl = ask_choice("請選擇切分方式：", [lbl for lbl, _ in SPLIT_METHOD_OPTIONS])
-    split_method = next(m for lbl, m in SPLIT_METHOD_OPTIONS if lbl == split_lbl)
+    if task_type == "clustering":
+        split_label, split_method = "不切分", "none"
+    else:
+        split_label = ask_choice("請選擇訓練與測試的切分比例：", list(SPLIT_OPTIONS.keys()))
+        split_lbl = ask_choice("請選擇切分方式：", [lbl for lbl, _ in SPLIT_METHOD_OPTIONS])
+        split_method = next(m for lbl, m in SPLIT_METHOD_OPTIONS if lbl == split_lbl)
     time_col, cutoff = None, None
-    if split_method != "random":
+    if split_method not in ("random", "none"):
         time_candidates = [c for c in df.columns if c != target]
         time_col = ask_choice("請選擇時間欄位（用於決定誰是較早、較晚的資料）：", time_candidates)
         parsed = parse_time(df[time_col])
@@ -569,8 +579,11 @@ def interactive_choices(df, preset=None):
         id_cols = ask_multi_choice(
             "請選擇 ID 欄位（可多選；選取者不作為特徵，也不輸出，直接 Enter 表示無）：", id_candidates)
 
-    split_size = SPLIT_OPTIONS[split_label]
-    if split_method == "random":
+    if split_method == "none":
+        idx_tr = np.arange(len(df))
+        idx_te = np.array([], dtype=int)
+    elif split_method == "random":
+        split_size = SPLIT_OPTIONS[split_label]
         strat = df[target].astype(str) if task_type == "classification" else None
         try:
             idx_tr, idx_te = train_test_split(np.arange(len(df)), test_size=split_size,
@@ -579,6 +592,7 @@ def interactive_choices(df, preset=None):
             idx_tr, idx_te = train_test_split(np.arange(len(df)), test_size=split_size,
                                               random_state=RANDOM_STATE)
     else:
+        split_size = SPLIT_OPTIONS[split_label]
         idx_tr, idx_te, _ = time_split_indices(
             df, {"time_col": time_col, "split_method": split_method, "cutoff": cutoff}, split_size)
     tr_df, te_df = df.iloc[idx_tr], df.iloc[idx_te]
@@ -598,7 +612,7 @@ def interactive_choices(df, preset=None):
     if numeric:
         num_diags = numeric_diagnostics(df, numeric, tr_df, te_df)
         diag_by_col = {d["column"]: d for d in num_diags}
-        render_numeric_summary(num_diags)
+        render_numeric_summary(num_diags, no_split=split_method == "none")
         print('\n' + SCALE_ADVICE)
         scale_label = ask_choice("請選擇縮放方式（一次設定，套用到所有數值欄位）：",
                                  [lbl for lbl, _ in SCALE_OPTIONS])
@@ -717,13 +731,17 @@ def time_split_indices(df, choices, test_size, report=None):
 
 
 def standardize(df, choices, report=None):
-    target = choices["target"]
-    if df[target].isna().any():
+    target = choices.get("target")
+    if target is not None and df[target].isna().any():
         raise ValueError(f"Target「{target}」有缺失值，請先以 Part 0 處理後再執行。")
 
-    test_size = SPLIT_OPTIONS[choices["split_label"]]
     method = choices.get("split_method", "random")
-    if method == "random":
+    if choices.get("task_type") == "clustering" or method == "none":
+        idx_tr = np.arange(len(df))
+        idx_te = np.array([], dtype=int)
+        n_bad = 0
+    elif method == "random":
+        test_size = SPLIT_OPTIONS[choices["split_label"]]
         stratify = None
         if choices["task_type"] == "classification":
             counts = df[target].value_counts(dropna=True)
@@ -755,6 +773,7 @@ def standardize(df, choices, report=None):
             np.arange(len(df)), test_size=test_size,
             random_state=RANDOM_STATE, stratify=stratify)
     else:
+        test_size = SPLIT_OPTIONS[choices["split_label"]]
         idx_tr, idx_te, n_bad = time_split_indices(df, choices, test_size, report)
         if report is not None and n_bad:
             report.write(f"提醒：時間欄位「{choices['time_col']}」有 {n_bad:,} 筆無法解析，"
@@ -813,7 +832,8 @@ def standardize(df, choices, report=None):
             out_te[col] = te_s
             fitted[col] = {"transform": c["transform"], "scale": c["scale"], "params": params}
 
-            oor = out_of_range_count(te_s, c["scale"], params)
+            oor = (None if choices.get("task_type") == "clustering"
+                   else out_of_range_count(te_s, c["scale"], params))
             log_rows.append({
                 "column": col,
                 "transform": c["transform"],
@@ -938,25 +958,36 @@ def check_replay_consistency(saved_fitted, new_fitted, report):
 
 def write_log(report, choices, log_rows, cat_info, n_train, n_test, train_out, test_out):
     section(report, "【1. 切分與設定】")
+    no_split = choices.get("task_type") == "clustering" or choices.get("split_method") == "none"
     is_cutoff = choices.get("split_method") == "time_cutoff"
-    ratio_text = "不適用（由截止點決定）" if is_cutoff else choices["split_label"]
+    ratio_text = ("不切分" if no_split else
+                  "不適用（由截止點決定）" if is_cutoff else choices["split_label"])
+    target_label = choices.get("target")
+    if target_label is None:
+        target_label = "無（分群）"
     report.write(format_table(
         ["項目", "內容"],
-        [["Target", choices["target"]],
+        [["Target", target_label],
          ["任務類型", choices["task_type"]],
-         ["適用的 Part4 版本", "分類版" if choices["task_type"] == "classification" else "迴歸版"],
+         ["適用的 Part4 版本", ("分類版" if choices["task_type"] == "classification"
+                             else "迴歸版" if choices["task_type"] == "regression"
+                             else "不適用（分群）")],
          ["切分比例", ratio_text],
-         ["切分方式", SPLIT_METHOD_LABEL.get(choices.get("split_method", "random"))],
+         ["切分方式", "不切分" if no_split else
+          SPLIT_METHOD_LABEL.get(choices.get("split_method", "random"))],
          ["時間欄位", choices.get("time_col") or "未使用"],
          ["截止點", choices.get("cutoff") or "未使用"],
          ["random_state", str(RANDOM_STATE)],
-         ["訓練筆數", f"{n_train:,}"],
-         ["測試筆數", f"{n_test:,}"],
-         ["實際測試比例", f"{n_test / (n_train + n_test):.1%}"],
+         ["使用資料筆數" if no_split else "訓練筆數", f"{n_train:,}"],
+         ["測試筆數", "不適用" if no_split else f"{n_test:,}"],
+         ["實際測試比例", "不適用" if no_split else f"{n_test / (n_train + n_test):.1%}"],
          ["不平衡處理", IMBALANCE_LABEL.get(choices.get("imbalance", "none"), "不處理")]],
         ["left", "left"],
     ))
-    report.write("說明：縮放與轉換參數只由訓練集計算，測試集只套用訓練集的參數。")
+    if no_split:
+        report.write("說明：此為無監督分群準備；全體資料不切分，轉換與縮放參數由全體資料計算。")
+    else:
+        report.write("說明：縮放與轉換參數只由訓練集計算，測試集只套用訓練集的參數。")
     dropped = choices.get("dropped_constant", [])
     if dropped:
         report.write(f"已排除常數欄位（只有一個值）：{', '.join(dropped)}")
@@ -979,30 +1010,40 @@ def write_log(report, choices, log_rows, cat_info, n_train, n_test, train_out, t
             ])
         report.write(format_table(
             ["欄位", "轉換", "縮放", "偏態（前）", "偏態（後）",
-             "訓練集平均（後）", "訓練集標準差（後）", "測試集超出範圍筆數"],
+             "全體資料平均（後）" if no_split else "訓練集平均（後）",
+             "全體資料標準差（後）" if no_split else "訓練集標準差（後）",
+             "測試集超出範圍筆數"],
             rows, ["left", "left", "left", "right", "right", "right", "right", "right"],
         ))
-        report.write("說明：偏態接近 0 代表分布較對稱；超出範圍筆數代表測試集有值落在訓練集範圍之外。")
+        if not no_split:
+            report.write("說明：偏態接近 0 代表分布較對稱；超出範圍筆數代表測試集有值落在訓練集範圍之外。")
     else:
         report.write("沒有需要轉換或縮放的數值欄位。")
 
     section(report, "【3. 類別欄位（虛擬變數）】")
     if cat_info:
-        rows = [[c, f"{len(i['categories'])}", f"{i['test_unseen_rows']:,}"]
+        rows = [[c, f"{len(i['categories'])}",
+                 "不適用" if no_split else f"{i['test_unseen_rows']:,}"]
                 for c, i in cat_info.items()]
         report.write(format_table(
-            ["欄位", "類別數（依訓練集）", "測試集未出現於訓練集的筆數"],
+            ["欄位", "類別數（依全體資料）" if no_split else "類別數（依訓練集）",
+             "測試集未出現於訓練集的筆數（不適用）" if no_split
+             else "測試集未出現於訓練集的筆數"],
             rows, ["left", "right", "right"],
         ))
-        report.write("說明：測試集中訓練集沒有的類別，在虛擬變數中全部為 0。")
+        if not no_split:
+            report.write("說明：測試集中訓練集沒有的類別，在虛擬變數中全部為 0。")
     else:
         report.write("沒有需要轉為虛擬變數的類別欄位。")
 
     section(report, "【4. 輸出檔案摘要】")
+    output_rows = [["分群準備資料" if no_split else "訓練檔",
+                    f"{len(train_out):,}", f"{train_out.shape[1]:,}"]]
+    if not no_split:
+        output_rows.append(["測試檔", f"{len(test_out):,}", f"{test_out.shape[1]:,}"])
     report.write(format_table(
         ["檔案", "列數", "欄數"],
-        [["訓練檔", f"{len(train_out):,}", f"{train_out.shape[1]:,}"],
-         ["測試檔", f"{len(test_out):,}", f"{test_out.shape[1]:,}"]],
+        output_rows,
         ["left", "right", "right"],
     ))
 
@@ -1041,7 +1082,7 @@ def run_part_b(df, choices, out_dir, report, replay=False, saved=None, source_na
     計算層：執行標準化與切分，寫出訓練檔、測試檔、設定檔與紀錄。
     不呼叫 input()，可直接給 Streamlit 使用。
     - replay=True 時不覆寫設定檔，改為檢查參數是否與原設定一致（需傳入 saved）。
-    回傳 dict：train_path、test_path、params_path、log_path、n_train、n_test。
+    回傳 dict：train_path、test_path（分群為 None）、params_path、log_path、n_train、n_test。
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1065,18 +1106,27 @@ def run_part_b(df, choices, out_dir, report, replay=False, saved=None, source_na
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         report.write(f"標準化設定已儲存：{params_path.resolve()}")
 
-    train_path = out_dir / f"{stem}_train_std.csv"
-    test_path = out_dir / f"{stem}_test_std.csv"
+    no_split = choices.get("task_type") == "clustering" or choices.get("split_method") == "none"
+    if no_split:
+        train_path = out_dir / f"{stem}_cluster_std.csv"
+        test_path = None
+    else:
+        train_path = out_dir / f"{stem}_train_std.csv"
+        test_path = out_dir / f"{stem}_test_std.csv"
     train_out.to_csv(train_path, index=False, encoding="utf-8-sig")
-    test_out.to_csv(test_path, index=False, encoding="utf-8-sig")
+    if test_path is not None:
+        test_out.to_csv(test_path, index=False, encoding="utf-8-sig")
 
     write_log(report, choices, log_rows, cat_info, n_tr, n_te, train_out, test_out)
-    report.write(f"\n訓練檔已輸出：{train_path.resolve()}")
-    report.write(f"測試檔已輸出：{test_path.resolve()}")
+    report.write(
+        f"\n{'分群準備資料' if no_split else '訓練檔'}已輸出：{train_path.resolve()}"
+    )
+    if test_path is not None:
+        report.write(f"測試檔已輸出：{test_path.resolve()}")
     report.write(f"紀錄已輸出：{report_path.resolve()}")
     return {
         "train_path": str(train_path),
-        "test_path": str(test_path),
+        "test_path": str(test_path) if test_path is not None else None,
         "params_path": str(params_path),
         "log_path": str(report_path),
         "n_train": n_tr,

@@ -196,7 +196,8 @@ def run_part5(df, setup, df_test=None, tree_params=None, workspace_id=None):
 
 
 def run_part_b(df, choices, source_name="data.csv", workspace_id=None):
-    """Part_b 切分與標準化。choices 需含 target、task_type、split_label、split_method、time_col、cutoff、
+    """Part_b 前處理：監督式任務切分，分群任務使用全體資料且不切分。
+    choices 需含 target、task_type、split_label、split_method、time_col、cutoff、
     imbalance、id_cols、leakage_cols、numeric（{欄位: {transform, scale}}）、categorical（{}）。"""
     out = _new_dir("partb", workspace_id)
     report = MemoryReport(out)
