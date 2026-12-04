@@ -384,6 +384,8 @@ def reset_dataset_state():
     widget_keys = (
         "target_select", "pa_target", "pa_use_check", "p1_source", "partb_apply_scale",
         "partb_apply_scale_button", "p4_target", "p4_task", "p4_confirm",
+        "shared_target", "shared_task_type", "shared_task_type_supervised",
+        "shared_id_cols", "shared_leakage_cols",
     )
     for key in widget_keys:
         st.session_state.pop(key, None)
@@ -521,32 +523,79 @@ if raw_df is not None:
         st.info(f"目前資料來源：{source_text}\n\n列數 {len(raw_df):,}；欄數 {raw_df.shape[1]:,}")
 
 
+def suggested_id_columns(columns):
+    """以常見欄名提示 ID 欄位；使用者仍可在多選欄位中修改。"""
+    id_tokens = {"id", "uuid", "guid", "識別碼", "編號"}
+    suggestions = []
+    for column in columns:
+        normalized = str(column).lower().replace("-", "_").replace(" ", "_")
+        if any(token in id_tokens for token in normalized.split("_")):
+            suggestions.append(column)
+    return suggestions
+
+
 def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
     """共用設定（Target、任務、ID、Leakage）：選一次，之後步驟沿用。"""
     saved = st.session_state["setup"]
     cols = list(df.columns)
-    target = st.selectbox("Target（Y）欄位", cols,
-                          index=cols.index(saved["target"]) if saved.get("target") in cols else 0,
-                          key="target_select")
+    if "shared_target" not in st.session_state:
+        st.session_state["shared_target"] = (
+            saved.get("target") if saved.get("target") in cols else cols[0]
+        )
+    target = st.selectbox("Target（Y）欄位", cols, key="shared_target")
     warn_target_mismatch(target)
     setup = {"target": target}
+    task_key = None
     if need_task:
         choices = task_options or SUPERVISED_TASKS
         labels = list(choices.keys())
         task_label_by_value = {value: label for label, value in choices.items()}
         current = task_label_by_value.get(saved.get("task_type"), labels[0])
-        setup["task_type"] = choices[st.radio("任務類型", labels, index=labels.index(current), horizontal=True)]
+        task_key = "shared_task_type" if "clustering" in choices.values() else "shared_task_type_supervised"
+        if task_key not in st.session_state:
+            st.session_state[task_key] = current
+        setup["task_type"] = choices[st.radio(
+            "任務類型", labels, index=labels.index(current), horizontal=True, key=task_key,
+        )]
     feature_pool = [c for c in cols if c != target]
     if need_id:
-        setup["id_cols"] = st.multiselect("ID 欄位（不作為特徵）", feature_pool,
-                                          default=[c for c in saved.get("id_cols", []) if c in feature_pool])
+        if "shared_id_cols" not in st.session_state:
+            initial_ids = saved.get("id_cols")
+            if initial_ids is None:
+                initial_ids = suggested_id_columns(feature_pool)
+            st.session_state["shared_id_cols"] = [c for c in initial_ids if c in feature_pool]
+        else:
+            st.session_state["shared_id_cols"] = [
+                c for c in st.session_state["shared_id_cols"] if c in feature_pool
+            ]
+        setup["id_cols"] = st.multiselect(
+            "ID 欄位（不作為特徵）", feature_pool, key="shared_id_cols",
+        )
         remaining = [c for c in feature_pool if c not in setup["id_cols"]]
-        setup["leakage_cols"] = st.multiselect("疑似 Leakage 欄位（不作為特徵）", remaining,
-                                               default=[c for c in saved.get("leakage_cols", []) if c in remaining])
+        if "shared_leakage_cols" not in st.session_state:
+            st.session_state["shared_leakage_cols"] = [
+                c for c in saved.get("leakage_cols", []) if c in remaining
+            ]
+        else:
+            st.session_state["shared_leakage_cols"] = [
+                c for c in st.session_state["shared_leakage_cols"] if c in remaining
+            ]
+        setup["leakage_cols"] = st.multiselect(
+            "疑似 Leakage 欄位（不作為特徵）", remaining, key="shared_leakage_cols",
+        )
     else:
         setup["id_cols"], setup["leakage_cols"] = [], []
     if st.button("儲存為共用設定"):
         st.session_state["setup"] = dict(setup)
+        task = setup.get("task_type")
+        if task in {"classification", "regression", "clustering"}:
+            task_labels = {value: label for label, value in TASKS.items()}
+            for key in ("shared_task_type", "shared_task_type_supervised"):
+                is_unsupported_clustering = (
+                    key == "shared_task_type_supervised" and task == "clustering"
+                )
+                if key != task_key and not is_unsupported_clustering:
+                    st.session_state[key] = task_labels[task]
         st.success("已儲存，之後步驟會沿用。")
     return setup
 
@@ -1219,7 +1268,7 @@ elif page.startswith("Part 2"):
     st.markdown("**注意**：此步驟為可選。結果僅供參考，最終模型選擇請以 Part 3 為準。")
     if need_data():
         st.caption(data_source_text())
-        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True)
+        setup = shared_setup_widgets(raw_df, need_task=True, need_id=True, task_options=TASKS)
         if st.button("執行檢查", type="primary"):
             with st.spinner("檢查中……"):
                 result = core.run_part2(raw_df, setup, workspace_id=workspace_id)
