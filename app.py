@@ -1154,11 +1154,18 @@ elif page.startswith("Part_b"):
                     "數量級提醒": r["ratio_hint"],
                 } for r in diag_rows]), hide_index=True, use_container_width=True)
         with left:
-            scale_to_apply = st.selectbox(
-                "一次套用到所有數值欄位的縮放規則",
-                list(SCALE_CHOICES.keys()), index=list(SCALE_CHOICES.keys()).index(default_scale),
-                key="partb_apply_scale",
-            )
+            scale_rule_col, scale_apply_col = st.columns([3, 2], vertical_alignment="bottom")
+            with scale_rule_col:
+                scale_to_apply = st.selectbox(
+                    "一次套用到所有數值欄位的縮放規則",
+                    list(SCALE_CHOICES.keys()), index=list(SCALE_CHOICES.keys()).index(default_scale),
+                    key="partb_apply_scale",
+                )
+            with scale_apply_col:
+                apply_scale = st.button(
+                    "套用此縮放規則到所有數值欄位", key="partb_apply_scale_button",
+                    use_container_width=True,
+                )
             st.caption("套用時只會改變縮放欄，各欄位原本的轉換選擇會保留；之後仍可逐欄調整。")
             edited = st.data_editor(
                 editor_df, hide_index=True, use_container_width=True,
@@ -1166,7 +1173,7 @@ elif page.startswith("Part_b"):
                     "轉換": st.column_config.SelectboxColumn(options=list(TRANSFORM_CHOICES.keys())),
                     "縮放": st.column_config.SelectboxColumn(options=list(SCALE_CHOICES.keys())),
                 }, disabled=["欄位"], key=editor_key)
-            if st.button("套用此縮放規則到所有數值欄位", key="partb_apply_scale_button"):
+            if apply_scale:
                 updated_editor = edited.copy()
                 updated_editor["縮放"] = scale_to_apply
                 st.session_state["partb_editor_base"] = updated_editor
