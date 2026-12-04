@@ -10,6 +10,7 @@ import hashlib
 import html
 import io
 import os
+import shutil
 import threading
 import time
 import zipfile
@@ -46,6 +47,7 @@ PAGE_HINTS = {
     "Part 3 模型比較": "比較多個模型，建議使用 Part_b 的切分。",
     "Part 4 正式訓練": "用 Part_b 輸出的檔案正式訓練模型。",
     "Part 5 決策樹": "產出可解讀的決策規則（可選）。",
+    "資料與報告管理": "搜尋、檢視並整理已保存的原始資料與分析成果。",
     "歷史報告庫": "從 outputs 資料夾選取並檢視先前保存的分析報告。",
     "新資料預測": "選擇已訓練模型，上傳新資料並保存預測結果。",
 }
@@ -77,6 +79,7 @@ FLOW_GUIDE = """
 6. **Part 4 正式訓練**：選定模型後，正式訓練並輸出測試結果。
 7. **新資料預測**（可選）：選擇已訓練模型，對新資料產生預測。
 8. **Part 5 決策樹**（可選）：產出可解讀的規則，適合管理決策。
+9. **資料與報告管理**：搜尋保存的原始資料與歷次成果，檢視空間並在確認後刪除。
 
 **共通注意事項**
 - 分類與迴歸會沿用共用 Target；分群不需要 Target，未排除的欄位都會作為特徵。
@@ -93,11 +96,13 @@ PAGES = [
     "Part 3 模型比較",
     "Part 4 正式訓練",
     "Part 5 決策樹",
+    "資料與報告管理",
     "歷史報告庫",
     "新資料預測",
 ]
 
 HISTORY_PAGE = "歷史報告庫"
+MANAGEMENT_PAGE = "資料與報告管理"
 OUTPUTS_ROOT = Path(__file__).resolve().parent / "outputs"
 
 
@@ -132,7 +137,9 @@ def discover_saved_datasets():
             path = Path(record["path"]).resolve()
             path.relative_to(OUTPUTS_ROOT.resolve())
             if path.is_file() and path.suffix.lower().lstrip(".") in SUPPORTED_DATA_EXTENSIONS:
-                records.append({**record, "path": str(path), "manifest": str(manifest)})
+                stat = path.stat()
+                records.append({**record, "path": str(path), "manifest": str(manifest),
+                                "size_bytes": stat.st_size, "modified": stat.st_mtime})
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return sorted(records, key=lambda item: item.get("saved_at", ""), reverse=True)
@@ -142,9 +149,11 @@ def persist_uploaded_source(uploaded_file):
     """將使用者已上傳來源檔保存於其資料工作區，以供日後選回。"""
     content = uploaded_file.getvalue()
     fingerprint = hashlib.sha256(content).hexdigest()
+    if fingerprint in st.session_state.get("_deleted_source_fingerprints", set()):
+        return False
     suffix = Path(uploaded_file.name).suffix.lower()
     if suffix.lstrip(".") not in SUPPORTED_DATA_EXTENSIONS:
-        return
+        return False
     workspace_id = dataset_workspace_id(uploaded_file.name, fingerprint)
     folder = OUTPUTS_ROOT / "web" / workspace_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -158,6 +167,7 @@ def persist_uploaded_source(uploaded_file):
                                         "path": str(source_path),
                                         "saved_at": datetime.now().isoformat(timespec="seconds")},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
 
 
 def _restore_workspace(workspace_id):
@@ -188,10 +198,11 @@ def _restore_workspace(workspace_id):
         }
     saved_partb = saved.get("partb", {})
     if saved_partb:
-        train_path = Path(saved_partb.get("train_path", ""))
+        train_path_text = saved_partb.get("train_path")
+        train_path = Path(train_path_text) if train_path_text else None
         test_path_text = saved_partb.get("test_path")
         test_path = Path(test_path_text) if test_path_text else None
-        if train_path.is_file():
+        if train_path is not None and train_path.is_file():
             train_df = _read_saved_table(train_path)
             restored["partb"] = {
                 "train": train_df,
@@ -279,13 +290,97 @@ def discover_saved_reports():
         if path.name == "cleaning_log.txt" and (path.parent / "report.txt").exists():
             continue
         try:
-            modified = path.stat().st_mtime
+            stat = path.stat()
+            modified = stat.st_mtime
             relative = path.relative_to(OUTPUTS_ROOT)
         except OSError:
             continue
         label = f"{relative.parent / path.name}｜{datetime.fromtimestamp(modified):%Y-%m-%d %H:%M}"
-        reports.append({"path": str(path), "label": label, "modified": modified})
+        reports.append({"path": str(path), "label": label, "modified": modified,
+                        "size_bytes": stat.st_size, "relative": str(relative)})
     return sorted(reports, key=lambda item: item["modified"], reverse=True)
+
+
+def format_bytes(size):
+    size = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+
+
+def folder_size_bytes(folder):
+    total = 0
+    for path in Path(folder).rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def safe_output_child(path):
+    """只允許操作 outputs 目錄內的檔案或資料夾。"""
+    root = OUTPUTS_ROOT.resolve()
+    candidate = Path(path).resolve()
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate if relative.parts else None
+
+
+def delete_saved_source(record):
+    source = safe_output_child(record.get("path", ""))
+    manifest = safe_output_child(record.get("manifest", ""))
+    if (source is None or manifest is None or manifest.name != "source.json"
+            or source.parent != manifest.parent or not source.is_file()):
+        raise ValueError("原始資料路徑不符合安全刪除條件。")
+    source.unlink()
+    manifest.unlink(missing_ok=True)
+
+
+def delete_report_output(report_path):
+    report = safe_output_child(report_path)
+    if report is None or not report.is_file():
+        raise ValueError("報告路徑不符合安全刪除條件。")
+    folder = report.parent
+    if (folder == OUTPUTS_ROOT.resolve() or (folder / "source.json").exists()
+            or (folder / "workspace_state.json").exists()):
+        raise ValueError("無法確認該次成果資料夾，未刪除任何檔案。")
+    shutil.rmtree(folder)
+    return folder
+
+
+def forget_deleted_output(folder):
+    folder = Path(folder).resolve()
+
+    def belongs_to_deleted_run(output_dir):
+        if not output_dir:
+            return False
+        try:
+            Path(output_dir).resolve().relative_to(folder)
+            return True
+        except ValueError:
+            return False
+
+    for store in [st.session_state.get("results", {})]:
+        for step, item in list(store.items()):
+            if belongs_to_deleted_run(item.get("result", {}).get("output_dir")):
+                store.pop(step, None)
+                if step == "partb":
+                    st.session_state["partb"] = None
+    for workspace in st.session_state.get("_dataset_workspaces", {}).values():
+        store = workspace.get("results", {})
+        for step, item in list(store.items()):
+            result = item.get("result", {})
+            if belongs_to_deleted_run(result.get("output_dir")):
+                store.pop(step, None)
+                if step == "partb":
+                    workspace["partb"] = None
+    if belongs_to_deleted_run(st.session_state.get("history_report_to_view")):
+        st.session_state.pop("history_report_to_view", None)
 
 
 def discover_saved_models():
@@ -316,6 +411,16 @@ def _open_history_report():
 
 history_reports = discover_saved_reports()
 history_report_labels = {item["path"]: item["label"] for item in history_reports}
+sidebar_report_labels = {}
+for item in history_reports:
+    report_path = Path(item["path"])
+    relative = report_path.relative_to(OUTPUTS_ROOT)
+    dataset_part = relative.parent.parent.name or relative.parent.name
+    run_part = relative.parent.name
+    sidebar_report_labels[item["path"]] = (
+        f"{dataset_part[-12:]} · {run_part} · {report_path.name} · "
+        f"{datetime.fromtimestamp(item['modified']):%m-%d %H:%M}"
+    )
 if st.session_state.get("history_report_choice") not in set(history_report_labels):
     st.session_state.pop("history_report_choice", None)
 
@@ -323,6 +428,8 @@ if "setup" not in st.session_state:
     st.session_state["setup"] = {}
 if "partb" not in st.session_state:
     st.session_state["partb"] = None
+for widget_key in st.session_state.pop("_pending_management_widget_clear", []):
+    st.session_state.pop(widget_key, None)
 
 with st.sidebar:
     st.header("資料與頁面")
@@ -338,8 +445,10 @@ with st.sidebar:
                                    type=SUPPORTED_DATA_EXTENSIONS, key="raw")
         if uploaded is not None:
             try:
-                persist_uploaded_source(uploaded)
-                st.caption("已在本機工作區保存來源檔，可於日後從「已保存資料」選回。")
+                if persist_uploaded_source(uploaded):
+                    st.caption("已在本機工作區保存來源檔，可於日後從「已保存資料」選回。")
+                else:
+                    st.caption("此檔案的保存副本已刪除；清除上傳後再上傳即可重新保存。")
             except OSError as error:
                 st.warning(f"來源檔未能保存：{error}")
     elif saved_datasets:
@@ -348,13 +457,16 @@ with st.sidebar:
             st.session_state.pop("saved_dataset_choice", None)
         selected_saved = st.selectbox(
             "已保存的原始資料", list(saved_options),
-            format_func=lambda path: (f"{saved_options[path]['name']}｜"
-                                      f"{Path(path).parent.name}"), key="saved_dataset_choice")
+            format_func=lambda path: (f"{Path(path).parent.name[-10:]} · "
+                                      f"{saved_options[path]['name']}"),
+            key="saved_dataset_choice")
         saved_record = saved_options[selected_saved]
         uploaded = SavedUpload(selected_saved, saved_record["name"])
     else:
         uploaded = None
         st.info("目前沒有保存的資料檔。上傳資料後會保存於本機 outputs/web 工作區。")
+    if uploaded is None:
+        st.session_state["_deleted_source_fingerprints"] = set()
     st.caption("來源檔保存在此程式的 outputs/web 工作區，供後續選取與恢復分析。")
     st.divider()
     page = st.radio("步驟", PAGES, label_visibility="collapsed", key="page_nav")
@@ -363,14 +475,27 @@ with st.sidebar:
     st.subheader("歷史報告庫")
     if history_reports:
         st.caption(f"已找到 {len(history_reports)} 份保存的報告")
-        st.selectbox(
-            "選擇舊報告", [None] + [item["path"] for item in history_reports],
-            format_func=lambda path: "選擇一份報告" if path is None else history_report_labels[path],
-            key="history_report_choice",
-        )
-        st.button("開啟所選報告", on_click=_open_history_report,
-                  disabled=not st.session_state.get("history_report_choice"),
-                  use_container_width=True)
+        history_query = st.text_input("搜尋報告", key="history_report_search",
+                                      placeholder="輸入檔名、資料夾或日期")
+        visible_reports = [item for item in history_reports
+                           if history_query.casefold() in
+                           f"{item['label']} {item['path']}".casefold()]
+        visible_paths = [item["path"] for item in visible_reports]
+        if st.session_state.get("history_report_choice") not in set(visible_paths):
+            st.session_state.pop("history_report_choice", None)
+        if visible_paths:
+            st.selectbox(
+                "選擇舊報告", [None] + visible_paths,
+                format_func=lambda path: ("選擇一份報告" if path is None
+                                          else sidebar_report_labels[path]),
+                key="history_report_choice",
+            )
+            st.button("開啟所選報告", on_click=_open_history_report,
+                      disabled=not st.session_state.get("history_report_choice"),
+                      use_container_width=True)
+        else:
+            st.caption("沒有符合搜尋條件的報告。")
+        st.caption("可直接在選單內輸入文字搜尋；完整檔名與路徑可在「資料與報告管理」查看。")
     else:
         st.caption("尚無保存報告；完成分析後，報告會出現在這裡。")
 
@@ -1527,6 +1652,131 @@ elif page.startswith("Part 5"):
                       workspace_id=workspace_id)
         job_panel("part5")
         show_remembered("part5")
+
+elif page == MANAGEMENT_PAGE:
+    st.title("資料與報告管理")
+    st.caption("這裡只管理 outputs 工作區內由程式保存的資料與成果。刪除前會要求再次確認。")
+    datasets_tab, reports_tab = st.tabs(["原始資料", "分析報告與成果"])
+
+    with datasets_tab:
+        saved_datasets = discover_saved_datasets()
+        st.subheader(f"已保存原始資料（{len(saved_datasets)}）")
+        dataset_query = st.text_input("搜尋原始資料", key="manager_dataset_search",
+                                      placeholder="輸入完整或部分檔名、格式")
+        matching_datasets = [item for item in saved_datasets
+                             if dataset_query.casefold() in
+                             f"{item.get('name', '')} {item['path']}".casefold()]
+        if matching_datasets:
+            dataset_table = pd.DataFrame([{
+                "檔名": item.get("name", Path(item["path"]).name),
+                "格式": Path(item["path"]).suffix.lower(),
+                "大小": format_bytes(item["size_bytes"]),
+                "保存時間": item.get("saved_at", ""),
+                "工作區": str(Path(item["path"]).parent.relative_to(OUTPUTS_ROOT)),
+            } for item in matching_datasets])
+            st.dataframe(dataset_table, use_container_width=True, hide_index=True)
+            dataset_options = {item["path"]: item for item in matching_datasets}
+            if st.session_state.get("manager_dataset_choice") not in dataset_options:
+                st.session_state.pop("manager_dataset_choice", None)
+            selected_source = st.selectbox(
+                "選擇要管理的原始資料", list(dataset_options),
+                format_func=lambda path: (
+                    f"{dataset_options[path].get('name', Path(path).name)} · "
+                    f"{format_bytes(dataset_options[path]['size_bytes'])} · "
+                    f"{Path(path).parent.name[-12:]}"
+                ),
+                key="manager_dataset_choice",
+            )
+            record = dataset_options[selected_source]
+            st.code(str(Path(record["path"]).relative_to(OUTPUTS_ROOT)), language=None)
+            st.caption("刪除只會移除保存的原始檔與來源索引；既有分析報告會保留。")
+            source_confirm_key = "confirm_delete_source_" + hashlib.sha1(
+                selected_source.encode("utf-8")
+            ).hexdigest()[:10]
+            source_confirmed = st.checkbox(
+                f"確認刪除原始資料「{record.get('name', Path(selected_source).name)}」",
+                key=source_confirm_key,
+            )
+            if st.button("刪除選取的原始資料", disabled=not source_confirmed,
+                         key="delete_managed_source", type="secondary"):
+                try:
+                    st.session_state.setdefault("_deleted_source_fingerprints", set()).add(
+                        record.get("fingerprint")
+                    )
+                    delete_saved_source(record)
+                    st.session_state.setdefault(
+                        "_pending_management_widget_clear", []
+                    ).append(source_confirm_key)
+                    st.success("原始資料與來源索引已刪除；相關報告仍保留。")
+                    st.rerun()
+                except (OSError, ValueError) as error:
+                    st.error(f"刪除失敗：{error}")
+        else:
+            st.info("沒有符合搜尋條件的已保存原始資料。")
+
+    with reports_tab:
+        reports_for_management = discover_saved_reports()
+        st.subheader(f"已保存報告（{len(reports_for_management)}）")
+        report_query = st.text_input("搜尋報告", key="manager_report_search",
+                                     placeholder="輸入檔名、資料集、步驟或日期")
+        matching_reports = [item for item in reports_for_management
+                            if report_query.casefold() in
+                            f"{item['relative']} {item['path']}".casefold()]
+        if matching_reports:
+            report_table = pd.DataFrame([{
+                "報告檔名": Path(item["path"]).name,
+                "資料夾／步驟": str(Path(item["relative"]).parent),
+                "修改時間": datetime.fromtimestamp(item["modified"]).strftime("%Y-%m-%d %H:%M"),
+                "報告大小": format_bytes(item["size_bytes"]),
+                "該次成果大小": format_bytes(folder_size_bytes(Path(item["path"]).parent)),
+            } for item in matching_reports])
+            st.dataframe(report_table, use_container_width=True, hide_index=True)
+            report_options = {item["path"]: item for item in matching_reports}
+            if st.session_state.get("manager_report_choice") not in report_options:
+                st.session_state.pop("manager_report_choice", None)
+            selected_managed_report = st.selectbox(
+                "選擇要檢視或整理的報告", list(report_options),
+                format_func=lambda path: (
+                    f"{Path(path).parent.parent.name[-12:]} · "
+                    f"{Path(path).parent.name} · {Path(path).name}"
+                ),
+                key="manager_report_choice",
+            )
+            report_record = report_options[selected_managed_report]
+            report_path = Path(selected_managed_report)
+            report_folder = report_path.parent
+            st.caption(f"完整路徑：{report_record['relative']}")
+            report_text = report_path.read_text(encoding="utf-8", errors="replace")
+            st.download_button(
+                "下載選取的報告", report_path.read_bytes(), file_name=report_path.name,
+                mime="text/plain", key=f"manager_download_{report_path.resolve()}",
+            )
+            with st.expander("預覽報告"):
+                st.markdown(to_md(report_text))
+            st.warning(
+                f"刪除會移除整個成果資料夾「{report_folder.relative_to(OUTPUTS_ROOT)}」，"
+                "包括此報告、圖表、表格和模型檔。原始資料不會刪除。"
+            )
+            report_confirm_key = "confirm_delete_report_" + hashlib.sha1(
+                selected_managed_report.encode("utf-8")
+            ).hexdigest()[:10]
+            report_confirmed = st.checkbox(
+                "我確認刪除這份報告所在的整個成果資料夾。", key=report_confirm_key,
+            )
+            if st.button("刪除選取報告及該次成果", disabled=not report_confirmed,
+                         key="delete_managed_report", type="secondary"):
+                try:
+                    deleted_folder = delete_report_output(selected_managed_report)
+                    forget_deleted_output(deleted_folder)
+                    st.session_state.setdefault(
+                        "_pending_management_widget_clear", []
+                    ).append(report_confirm_key)
+                    st.success("該次報告與成果資料夾已刪除。")
+                    st.rerun()
+                except (OSError, ValueError) as error:
+                    st.error(f"刪除失敗：{error}")
+        else:
+            st.info("沒有符合搜尋條件的已保存報告。")
 
 elif page == HISTORY_PAGE:
     st.title("歷史報告庫")
