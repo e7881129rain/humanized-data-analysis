@@ -439,8 +439,24 @@ def _clear_ui_session():
 
 with st.sidebar:
     st.header("資料與頁面")
-    font_label = st.radio("文字大小", list(FONT_SCALES.keys()), index=0,
-                          horizontal=True, key="font_size")
+    font_label = st.selectbox("文字大小", list(FONT_SCALES.keys()), index=0,
+                              key="font_size")
+    st.caption("頁面操作")
+    running_jobs = any(
+        isinstance(job, dict) and job.get("status") == "running"
+        for job in st.session_state.get("_jobs", {}).values()
+    )
+    refresh_col, clear_col = st.columns(2)
+    with refresh_col:
+        if st.button("重新整理", help="重新執行目前頁面", use_container_width=True,
+                     key="refresh_current_page"):
+            st.rerun()
+    with clear_col:
+        st.button("清空頁面", help="重設本次工作階段，不刪除已保存的檔案",
+                  use_container_width=True, key="clear_current_page",
+                  on_click=_clear_ui_session, disabled=running_jobs)
+    if running_jobs:
+        st.caption("背景工作執行中，完成後才能清空頁面狀態。")
     st.divider()
     saved_datasets = discover_saved_datasets()
     data_mode = st.radio("資料來源", ["上傳新資料", "選擇已保存資料"],
@@ -477,19 +493,6 @@ with st.sidebar:
     st.divider()
     page = st.radio("步驟", PAGES, label_visibility="collapsed", key="page_nav")
     st.caption(PAGE_HINTS.get(page, ""))
-    st.divider()
-    st.subheader("頁面操作")
-    if st.button("重新整理頁面", use_container_width=True, key="refresh_current_page"):
-        st.rerun()
-    running_jobs = any(
-        isinstance(job, dict) and job.get("status") == "running"
-        for job in st.session_state.get("_jobs", {}).values()
-    )
-    st.caption("清空會重設本次頁面狀態；已保存的原始資料、報告與模型不會刪除。")
-    st.button("清空頁面", use_container_width=True, key="clear_current_page",
-              on_click=_clear_ui_session, disabled=running_jobs)
-    if running_jobs:
-        st.caption("背景工作執行中，完成後才能清空頁面狀態。")
     st.divider()
     st.subheader("歷史報告庫")
     if history_reports:
