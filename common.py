@@ -542,17 +542,19 @@ def ask_use_cleaned(cleaned_path):
 
 
 _WINDOWS_RESERVED_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
+    *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "¹²³"),
 }
+_MAX_PATH_COMPONENT_LENGTH = 80
 
 
 def safe_path_component(value, fallback="dataset"):
     """將資料集名稱轉成可用於 Windows、macOS 與 Linux 的單一路徑元件。"""
     original = str(value)
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", original)
-    text = text.rstrip(" .")[:120].rstrip(" .")
+    text = text.rstrip(" .")[:_MAX_PATH_COMPONENT_LENGTH].rstrip(" .")
     if not text:
         text = fallback
     reserved_base = text.split(".", 1)[0].upper()
@@ -560,7 +562,7 @@ def safe_path_component(value, fallback="dataset"):
         text = f"_{text}"
     if text != original:
         suffix = "_" + hashlib.sha256(original.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
-        text = text[:120 - len(suffix)].rstrip(" .") + suffix
+        text = text[:_MAX_PATH_COMPONENT_LENGTH - len(suffix)].rstrip(" .") + suffix
     return text
 
 
