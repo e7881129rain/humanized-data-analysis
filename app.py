@@ -47,9 +47,9 @@ PAGE_HINTS = {
     "Part 3 模型比較": "比較多個模型，建議使用 Part_b 的切分。",
     "Part 4 正式訓練": "用 Part_b 輸出的檔案正式訓練模型。",
     "Part 5 決策樹": "產出可解讀的決策規則（可選）。",
+    "Part 6 新資料預測": "選擇 Part 4 已訓練的模型，對新資料產生預測。",
     "資料與報告管理": "搜尋、檢視並整理已保存的原始資料與分析成果。",
     "歷史報告庫": "從 outputs 資料夾選取並檢視先前保存的分析報告。",
-    "新資料預測": "選擇已訓練模型，上傳新資料並保存預測結果。",
 }
 
 
@@ -77,8 +77,8 @@ FLOW_GUIDE = """
 4. **Part_b 切分與標準化**：產生訓練檔與測試檔。**之後的 Part 3、4 建議都用這份切分**，結果才能比較。
 5. **Part 3 模型比較**：比較多個模型的訓練與測試表現。
 6. **Part 4 正式訓練**：選定模型後，正式訓練並輸出測試結果。
-7. **新資料預測**（可選）：選擇已訓練模型，對新資料產生預測。
-8. **Part 5 決策樹**（可選）：產出可解讀的規則，適合管理決策。
+7. **Part 5 決策樹**（可選）：產出可解讀的規則，適合管理決策。
+8. **Part 6 新資料預測**（可選）：選擇已訓練模型，對新資料產生預測。
 9. **資料與報告管理**：搜尋保存的原始資料與歷次成果，檢視空間並在確認後刪除。
 
 **共通注意事項**
@@ -96,9 +96,9 @@ PAGES = [
     "Part 3 模型比較",
     "Part 4 正式訓練",
     "Part 5 決策樹",
+    "Part 6 新資料預測",
     "資料與報告管理",
     "歷史報告庫",
-    "新資料預測",
 ]
 
 HISTORY_PAGE = "歷史報告庫"
@@ -1620,7 +1620,7 @@ elif page.startswith("Part 4"):
         if model_files:
             st.markdown("#### 已訓練模型下載")
             st.caption("模型檔包含已訓練的 Pipeline；可在 Python 使用 core.predict_new_data()，"
-                       "或到左側「新資料預測」頁上傳資料並產生預測。")
+                       "或到左側「Part 6 新資料預測」頁上傳資料並產生預測。")
             for model_file in model_files:
                 st.download_button(
                     f"下載 {model_file.stem}", model_file.read_bytes(),
@@ -1799,8 +1799,8 @@ elif page == HISTORY_PAGE:
             )
             st.markdown(to_md(report_text))
 
-elif page == "新資料預測":
-    st.title("新資料預測")
+elif page == "Part 6 新資料預測":
+    st.title("Part 6 新資料預測")
     st.markdown("選擇 Part 4 已訓練並保存的模型，再上傳新資料產生預測。"
                 "預測資料需包含模型訓練時使用的欄位；未知類別會依模型前處理規則處理。")
     saved_models = discover_saved_models()
@@ -1846,7 +1846,7 @@ elif page == "新資料預測":
                 prediction_result.to_csv(csv_path, index=False, encoding="utf-8-sig")
                 target = artifact.get("target", "未記錄") if isinstance(artifact, dict) else "未記錄"
                 report_text = (
-                    "新資料預測報告\n"
+                    "Part 6 新資料預測報告\n"
                     f"模型檔：{selected_model}\n"
                     f"Target：{target}\n"
                     f"新資料：{prediction_file.name}\n"
