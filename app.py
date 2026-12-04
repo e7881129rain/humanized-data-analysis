@@ -431,6 +431,12 @@ if "partb" not in st.session_state:
 for widget_key in st.session_state.pop("_pending_management_widget_clear", []):
     st.session_state.pop(widget_key, None)
 
+
+def _clear_ui_session():
+    """清除本次網頁工作階段；outputs 中的保存檔案不受影響。"""
+    st.session_state.clear()
+
+
 with st.sidebar:
     st.header("資料與頁面")
     font_label = st.radio("文字大小", list(FONT_SCALES.keys()), index=0,
@@ -471,6 +477,19 @@ with st.sidebar:
     st.divider()
     page = st.radio("步驟", PAGES, label_visibility="collapsed", key="page_nav")
     st.caption(PAGE_HINTS.get(page, ""))
+    st.divider()
+    st.subheader("頁面操作")
+    if st.button("重新整理頁面", use_container_width=True, key="refresh_current_page"):
+        st.rerun()
+    running_jobs = any(
+        isinstance(job, dict) and job.get("status") == "running"
+        for job in st.session_state.get("_jobs", {}).values()
+    )
+    st.caption("清空會重設本次頁面狀態；已保存的原始資料、報告與模型不會刪除。")
+    st.button("清空頁面", use_container_width=True, key="clear_current_page",
+              on_click=_clear_ui_session, disabled=running_jobs)
+    if running_jobs:
+        st.caption("背景工作執行中，完成後才能清空頁面狀態。")
     st.divider()
     st.subheader("歷史報告庫")
     if history_reports:
