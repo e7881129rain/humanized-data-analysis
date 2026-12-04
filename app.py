@@ -33,7 +33,7 @@ from model_params_regression import PARAM_SCHEMA_REGRESSION
 import part_4_classification
 import part_4_regression
 import progress
-from common import load_data  # noqa: F401  (保留，供之後擴充)
+from common import load_data, safe_path_component  # noqa: F401  (保留，供之後擴充)
 
 st.set_page_config(page_title="資料分析工具", layout="wide")
 
@@ -106,9 +106,7 @@ def workspace_state_file(workspace_id):
 
 
 def dataset_workspace_id(filename, fingerprint):
-    stem = "".join(c if c.isalnum() or c in "._-" else "_"
-                   for c in Path(filename).stem).strip("._")[:80] or "dataset"
-    return f"{stem}_{fingerprint[:12]}"
+    return safe_path_component(f"{Path(filename).stem}_{fingerprint[:12]}")
 
 
 class SavedUpload:

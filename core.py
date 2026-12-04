@@ -14,7 +14,7 @@ import pandas as pd
 import part_1
 
 
-from common import start_table_sink, note_title, finish_table_sink
+from common import start_table_sink, note_title, finish_table_sink, safe_path_component
 
 
 class MemoryReport:
@@ -99,10 +99,7 @@ _MODEL_CONFIG_LOCK = threading.Lock()
 def _new_dir(prefix, workspace_id=None):
     """建立不覆蓋舊結果的永久網頁輸出目錄。"""
     root = Path(__file__).resolve().parent / "outputs" / "web"
-    safe_workspace = "".join(
-        char if char.isalnum() or char in "._-" else "_"
-        for char in str(workspace_id or "default")
-    ).strip("._")[:100] or "dataset"
+    safe_workspace = safe_path_component(workspace_id or "default")
     run_name = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}"
     out = root / safe_workspace / run_name
     out.mkdir(parents=True, exist_ok=False)
