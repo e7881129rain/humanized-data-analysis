@@ -269,12 +269,17 @@ def compare_saved_dataframes(left, right, key_columns):
     right_only = merged[merged["_merge"] == "right_only"]
     both = merged[merged["_merge"] == "both"]
     changes = []
+    changed_cell_count = 0
+    max_change_details = 5000
     for column in (column for column in common_columns if column not in key_columns):
         left_values = both[f"{column}__左側"].astype("object")
         right_values = both[f"{column}__右側"].astype("object")
         equal = left_values.eq(right_values).fillna(False) | (
             left_values.isna() & right_values.isna())
-        for row_index in both.index[~equal]:
+        changed_indices = both.index[~equal]
+        changed_cell_count += len(changed_indices)
+        remaining = max_change_details - len(changes)
+        for row_index in changed_indices[:max(remaining, 0)]:
             row = {key: both.at[row_index, key] for key in key_columns}
             row.update({"欄位": column, "左側值": both.at[row_index, f"{column}__左側"],
                         "右側值": both.at[row_index, f"{column}__右側"]})
@@ -294,6 +299,7 @@ def compare_saved_dataframes(left, right, key_columns):
     return {
         "schema": schema, "method": f"依欄位比對：{', '.join(map(str, key_columns))}",
         "left_only_count": len(left_only), "right_only_count": len(right_only),
+        "changed_cell_count": changed_cell_count,
         "changed_cells": pd.DataFrame(changes),
         "removed_rows": unmatched_records(left_only, left_columns, "左側"),
         "added_rows": unmatched_records(right_only, right_columns, "右側"),
@@ -412,12 +418,15 @@ def render_saved_dataset_manager():
                 st.session_state["manager_compare_keys"] = [
                     column for column in st.session_state["manager_compare_keys"]
                     if column in common_columns]
-            key_columns = st.multiselect(
-                "比對鍵欄位（可複選；留空時以整列內容比對並忽略列順序）",
-                common_columns, default=likely_keys[:1], key="manager_compare_keys")
-            if not st.button("開始比對", type="primary", key="run_dataset_comparison"):
+            with st.form("dataset_comparison_form"):
+                key_columns = st.multiselect(
+                    "比對鍵欄位（可複選；留空時以整列內容比對並忽略列順序）",
+                    common_columns, default=likely_keys[:1], key="manager_compare_keys")
+                submitted = st.form_submit_button("開始比對", type="primary")
+            if not submitted:
                 return
-            result = compare_saved_dataframes(left, right, key_columns)
+            with st.spinner("正在比對資料，請稍候…"):
+                result = compare_saved_dataframes(left, right, key_columns)
             if result.get("error"):
                 st.error(result["error"])
                 return
@@ -427,7 +436,8 @@ def render_saved_dataset_manager():
                 "資料 A 欄數": len(left.columns), "資料 B 欄數": len(right.columns),
                 "A 有、B 沒有的資料列": result["left_only_count"],
                 "B 有、A 沒有的資料列": result["right_only_count"],
-                "值不同的儲存格": len(result["changed_cells"]),
+                "值不同的儲存格": result.get("changed_cell_count",
+                                            len(result["changed_cells"])),
             })
             schema = result["schema"]
             schema_a, schema_b = st.columns(2)
@@ -450,7 +460,12 @@ def render_saved_dataset_manager():
                 if not frame.empty:
                     with st.expander(f"{title}（{len(frame):,}）"):
                         st.dataframe(frame.head(500), use_container_width=True, hide_index=True)
-                        if len(frame) > 500:
-                            st.caption("畫面最多顯示前 500 筆。")
+                        detail_total = (result.get("changed_cell_count", len(frame))
+                                        if title == "值不同的欄位與儲存格" else len(frame))
+                        if detail_total > 500:
+                            st.caption(f"畫面最多顯示前 500 筆；完整差異共 {detail_total:,} 筆。")
+                        elif (title == "值不同的欄位與儲存格"
+                              and detail_total > len(frame)):
+                            st.caption(f"完整差異共 {detail_total:,} 筆；僅保留前 {len(frame):,} 筆明細。")
         except (OSError, ValueError, TypeError, pd.errors.ParserError) as error:
             st.error(f"讀取資料或比對失敗：{error}")
