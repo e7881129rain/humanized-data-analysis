@@ -309,34 +309,6 @@ def format_bytes(size):
         size /= 1024
 
 
-def compact_middle(value, max_chars=20):
-    """保留字串頭尾，中段以 ... 收合，便於窄欄位辨識。"""
-    value = str(value)
-    if len(value) <= max_chars:
-        return value
-    if max_chars <= 3:
-        return "." * max_chars
-    remaining = max_chars - 3
-    head = (remaining + 1) // 2
-    tail = remaining // 2
-    return f"{value[:head]}...{value[-tail:]}"
-
-
-def compact_filename(filename, max_chars=20):
-    """修剪長檔名時保留副檔名與檔名頭尾。"""
-    filename = str(filename)
-    suffix = Path(filename).suffix
-    if len(filename) <= max_chars:
-        return filename
-    stem = filename[:-len(suffix)] if suffix else filename
-    available = max_chars - len(suffix) - 3
-    if available < 2:
-        return compact_middle(filename, max_chars)
-    head = (available + 1) // 2
-    tail = available // 2
-    return f"{stem[:head]}...{stem[-tail:]}{suffix}"
-
-
 def folder_size_bytes(folder):
     total = 0
     for path in Path(folder).rglob("*"):
@@ -440,23 +412,34 @@ def _open_history_report():
 history_reports = discover_saved_reports()
 history_report_labels = {item["path"]: item["label"] for item in history_reports}
 sidebar_report_labels = {}
+step_labels = {"part1": "Part 1 品質診斷", "part_a": "Part A 資料清洗",
+               "part_b": "Part B 特徵處理", "part2": "Part 2 準備度檢查",
+               "part3": "Part 3 建模前分析", "part4": "Part 4 模型訓練",
+               "part5": "Part 5 決策樹", "prediction": "Part 6 新資料預測"}
 for item in history_reports:
     report_path = Path(item["path"])
     relative = report_path.relative_to(OUTPUTS_ROOT)
-    dataset_part = relative.parent.parent.name or relative.parent.name
+    # 網頁版工作區有來源 manifest，可用真正檔名取代內部雜湊工作區 ID。
+    if len(relative.parts) >= 4 and relative.parts[0] == "web":
+        workspace_dir = OUTPUTS_ROOT / "web" / relative.parts[1]
+        try:
+            source_name = json.loads((workspace_dir / "source.json").read_text(
+                encoding="utf-8")).get("name")
+        except (OSError, ValueError, TypeError):
+            source_name = None
+        dataset_name = source_name or relative.parts[1]
+        step_name = relative.parts[2].split("_")[0]
+    else:
+        dataset_name = relative.parts[0] if len(relative.parts) > 1 else relative.parent.name
+        step_name = relative.parent.name.split("_")[0]
+    step_label = step_labels.get(step_name, step_name)
     run_part = relative.parent.name
-    step_name = run_part.split("_")[0]
-    step_labels = {"part1": "P1", "part_a": "Pa", "part_b": "Pb", "part2": "P2",
-                   "part3": "P3", "part4": "P4", "part5": "P5", "prediction": "預測"}
-    step_label = step_labels.get(step_name, compact_middle(step_name, 5))
-    remaining_run_name = run_part[len(step_name):]
-    if step_name == "part4" and remaining_run_name.startswith(("_classification", "_regression")):
-        step_label = "P4C" if "classification" in remaining_run_name else "P4R"
-    run_suffix = (run_part[-4:]
-                  if any(char.isdigit() for char in remaining_run_name) else "")
-    sidebar_report_labels[item["path"]] = (
-        f"{compact_middle(dataset_part, 13)} · {step_label}{run_suffix}"
-    )
+    if step_name == "part4" and "classification" in run_part:
+        step_label = "Part 4 分類模型"
+    elif step_name == "part4" and "regression" in run_part:
+        step_label = "Part 4 迴歸模型"
+    timestamp = datetime.fromtimestamp(item["modified"]).strftime("%Y-%m-%d %H:%M")
+    sidebar_report_labels[item["path"]] = f"{dataset_name}｜{step_label}｜{timestamp}"
 if st.session_state.get("history_report_choice") not in set(history_report_labels):
     st.session_state.pop("history_report_choice", None)
 
@@ -516,8 +499,8 @@ with st.sidebar:
         selected_saved = st.selectbox(
             "已保存的原始資料", list(saved_options),
             format_func=lambda path: (
-                f"{compact_filename(saved_options[path]['name'], 19)} · "
-                f"{Path(path).parent.name[-4:]}"
+                f"{saved_options[path]['name']} · "
+                f"{format_bytes(saved_options[path]['size_bytes'])}"
             ),
             key="saved_dataset_choice")
         saved_record = saved_options[selected_saved]
@@ -553,7 +536,7 @@ with st.sidebar:
             )
             selected_history_path = st.session_state.get("history_report_choice")
             if selected_history_path:
-                st.caption(f"已選：{Path(selected_history_path).name}")
+                st.caption(f"已選報告：{Path(selected_history_path).relative_to(OUTPUTS_ROOT)}")
             st.button("開啟所選報告", on_click=_open_history_report,
                       disabled=not st.session_state.get("history_report_choice"),
                       use_container_width=True)
@@ -1759,8 +1742,7 @@ elif page == MANAGEMENT_PAGE:
                 "選擇要管理的原始資料", list(dataset_options),
                 format_func=lambda path: (
                     f"{dataset_options[path].get('name', Path(path).name)} · "
-                    f"{format_bytes(dataset_options[path]['size_bytes'])} · "
-                    f"{Path(path).parent.name[-12:]}"
+                    f"{format_bytes(dataset_options[path]['size_bytes'])}"
                 ),
                 key="manager_dataset_choice",
             )
@@ -1813,10 +1795,8 @@ elif page == MANAGEMENT_PAGE:
                 st.session_state.pop("manager_report_choice", None)
             selected_managed_report = st.selectbox(
                 "選擇要檢視或整理的報告", list(report_options),
-                format_func=lambda path: (
-                    f"{Path(path).parent.parent.name[-12:]} · "
-                    f"{Path(path).parent.name} · {Path(path).name}"
-                ),
+                format_func=lambda path: sidebar_report_labels.get(
+                    path, report_options[path]["relative"]),
                 key="manager_report_choice",
             )
             report_record = report_options[selected_managed_report]
