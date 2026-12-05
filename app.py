@@ -34,6 +34,7 @@ from model_params_regression import PARAM_SCHEMA_REGRESSION
 import part_4_classification
 import part_4_regression
 import progress
+import dataset_management
 from common import load_data, safe_path_component  # noqa: F401  (保留，供之後擴充)
 
 st.set_page_config(page_title="資料分析工具", layout="wide")
@@ -127,79 +128,6 @@ class SavedUpload:
         return memoryview(self.getvalue())
 
 
-def discover_saved_datasets():
-    records = []
-    if not OUTPUTS_ROOT.is_dir():
-        return records
-    for manifest in (OUTPUTS_ROOT / "web").glob("*/source.json"):
-        try:
-            record = json.loads(manifest.read_text(encoding="utf-8"))
-            path = Path(record["path"]).resolve()
-            path.relative_to(OUTPUTS_ROOT.resolve())
-            if path.is_file() and path.suffix.lower().lstrip(".") in SUPPORTED_DATA_EXTENSIONS:
-                stat = path.stat()
-                records.append({**record, "kind": "original", "kind_label": "原始資料",
-                                "path": str(path), "manifest": str(manifest),
-                                "size_bytes": stat.st_size, "modified": stat.st_mtime})
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    for manifest in (OUTPUTS_ROOT / "web").glob("*/cleaned_datasets/*/dataset.json"):
-        try:
-            record = json.loads(manifest.read_text(encoding="utf-8"))
-            tombstone = (manifest.parent.parent.parent / "cleaned_datasets" /
-                         ".deleted_runs" / f"{manifest.parent.name}.json")
-            if tombstone.exists():
-                continue
-            path = Path(record["path"]).resolve()
-            path.relative_to(OUTPUTS_ROOT.resolve())
-            if path.is_file() and path.suffix.lower().lstrip(".") in SUPPORTED_DATA_EXTENSIONS:
-                stat = path.stat()
-                records.append({**record, "kind": "cleaned", "kind_label": "清洗後資料",
-                                "path": str(path), "manifest": str(manifest),
-                                "size_bytes": stat.st_size, "modified": stat.st_mtime})
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    # 兼容更新前已完成的網頁清洗結果，納入所有仍存在的 Part_a 輸出資料。
-    for path in (OUTPUTS_ROOT / "web").glob("*/part_a_*/cleaned_data.csv"):
-        try:
-            path = path.resolve()
-            path.relative_to(OUTPUTS_ROOT.resolve())
-            if (not path.is_file() or path.name != "cleaned_data.csv"
-                    or not path.parent.name.startswith("part_a_")):
-                continue
-            workspace_dir = path.parent.parent
-            copied_manifest = (workspace_dir / "cleaned_datasets" /
-                               path.parent.name / "dataset.json")
-            tombstone = (workspace_dir / "cleaned_datasets" / ".deleted_runs" /
-                         f"{path.parent.name}.json")
-            if copied_manifest.exists() or tombstone.exists():
-                continue
-            stat = path.stat()
-            try:
-                source_name = json.loads((workspace_dir / "source.json").read_text(
-                    encoding="utf-8")).get("name", "")
-            except (OSError, ValueError, TypeError):
-                source_name = ""
-            if not source_name:
-                try:
-                    saved = json.loads((workspace_dir / "workspace_state.json").read_text(
-                        encoding="utf-8"))
-                    source_name = saved.get("cleaned", {}).get("source", "")
-                except (OSError, ValueError, TypeError):
-                    source_name = ""
-            records.append({
-                "name": f"{Path(source_name).stem or path.parent.name}_cleaned.csv",
-                "source_name": source_name,
-                "kind": "cleaned_legacy", "kind_label": "清洗後資料",
-                "path": str(path), "manifest": "",
-                "saved_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
-                "size_bytes": stat.st_size, "modified": stat.st_mtime,
-            })
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return sorted(records, key=lambda item: item.get("saved_at", ""), reverse=True)
-
-
 def persist_uploaded_source(uploaded_file):
     """將使用者已上傳來源檔保存於其資料工作區，以供日後選回。"""
     content = uploaded_file.getvalue()
@@ -223,43 +151,6 @@ def persist_uploaded_source(uploaded_file):
                                         "saved_at": datetime.now().isoformat(timespec="seconds")},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
     return True
-
-
-def persist_cleaned_dataset(df, source_name, workspace_id, run_id):
-    """將清洗結果另存為獨立資料集，避免刪除分析報告時一併移除。"""
-    if not workspace_id or not run_id:
-        return None
-    run_folder_name = safe_path_component(str(run_id))
-    workspace_dir = OUTPUTS_ROOT / "web" / str(workspace_id)
-    tombstone = workspace_dir / "cleaned_datasets" / ".deleted_runs" / f"{run_folder_name}.json"
-    if tombstone.exists():
-        return None
-    folder = workspace_dir / "cleaned_datasets" / run_folder_name
-    folder.mkdir(parents=True, exist_ok=True)
-    cleaned_name = f"{Path(source_name).stem}_cleaned.csv"
-    data_path = folder / cleaned_name
-    manifest = folder / "dataset.json"
-    if not data_path.exists():
-        df.to_csv(data_path, index=False, encoding="utf-8-sig")
-    if not manifest.exists():
-        manifest.write_text(json.dumps({
-            "name": cleaned_name,
-            "source_name": source_name,
-            "path": str(data_path),
-            "saved_at": datetime.now().isoformat(timespec="seconds"),
-            "fingerprint": dataframe_fingerprint(df),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-    return data_path
-
-
-def mark_cleaned_dataset_deleted(workspace_dir, run_id):
-    folder_name = safe_path_component(str(run_id))
-    marker = (Path(workspace_dir) / "cleaned_datasets" / ".deleted_runs" /
-              f"{folder_name}.json")
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps({"run_id": folder_name,
-                                  "deleted_at": datetime.now().isoformat(timespec="seconds")},
-                                 ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _restore_workspace(workspace_id):
@@ -327,106 +218,6 @@ def _read_saved_table(path):
     return read_uploaded_data(type("SavedUpload", (), {
         "name": path.name, "getvalue": lambda self: path.read_bytes()
     })())
-
-
-@st.cache_data(show_spinner=False, max_entries=8)
-def read_saved_dataset_cached(path, modified, size_bytes):
-    """依檔案時間與大小快取管理頁面所讀取的資料集。"""
-    return _read_saved_table(path)
-
-
-def compare_saved_dataframes(left, right, key_columns):
-    """比較欄位結構、鍵值列及共同欄位的儲存格差異。"""
-    left_columns = list(left.columns)
-    right_columns = list(right.columns)
-    common_columns = [column for column in left_columns if column in set(right_columns)]
-    schema = {
-        "左側獨有欄位": [column for column in left_columns if column not in set(right_columns)],
-        "右側獨有欄位": [column for column in right_columns if column not in set(left_columns)],
-        "共同欄位": common_columns,
-        "欄位型別不同": [
-            {"欄位": column, "左側型別": str(left[column].dtype),
-             "右側型別": str(right[column].dtype)}
-            for column in common_columns if str(left[column].dtype) != str(right[column].dtype)
-        ],
-    }
-    if not key_columns:
-        if not common_columns:
-            return {"schema": schema, "method": "無共同欄位", "error":
-                    "兩份資料沒有相同欄位，無法比較資料列內容。"}
-        left_hashes = pd.util.hash_pandas_object(left[common_columns], index=False).to_numpy()
-        right_hashes = pd.util.hash_pandas_object(right[common_columns], index=False).to_numpy()
-        left_counts = pd.Series(left_hashes).value_counts()
-        right_counts = pd.Series(right_hashes).value_counts()
-        all_hashes = set(left_counts.index) | set(right_counts.index)
-        left_only_count = sum(max(int(left_counts.get(value, 0) - right_counts.get(value, 0)), 0)
-                              for value in all_hashes)
-        right_only_count = sum(max(int(right_counts.get(value, 0) - left_counts.get(value, 0)), 0)
-                               for value in all_hashes)
-        left_excess = {value: max(int(left_counts.get(value, 0) - right_counts.get(value, 0)), 0)
-                       for value in all_hashes}
-        right_excess = {value: max(int(right_counts.get(value, 0) - left_counts.get(value, 0)), 0)
-                        for value in all_hashes}
-        removed_indices, added_indices = [], []
-        for index, value in enumerate(left_hashes):
-            if left_excess.get(value, 0):
-                removed_indices.append(index)
-                left_excess[value] -= 1
-        for index, value in enumerate(right_hashes):
-            if right_excess.get(value, 0):
-                added_indices.append(index)
-                right_excess[value] -= 1
-        return {"schema": schema, "method": "整列比對（忽略列順序）",
-                "left_only_count": left_only_count, "right_only_count": right_only_count,
-                "changed_cells": pd.DataFrame(),
-                "removed_rows": left.iloc[removed_indices][common_columns].copy(),
-                "added_rows": right.iloc[added_indices][common_columns].copy()}
-
-    for frame_name, frame in (("左側", left), ("右側", right)):
-        if frame[key_columns].isna().any().any():
-            return {"schema": schema, "error": f"{frame_name}資料的比對鍵含空值，請改選其他欄位。"}
-        if frame.duplicated(key_columns).any():
-            return {"schema": schema,
-                    "error": f"{frame_name}資料的比對鍵不唯一，請改選能唯一識別資料列的欄位組合。"}
-
-    merged = left.merge(right, how="outer", on=key_columns, suffixes=("__左側", "__右側"),
-                        indicator=True, validate="one_to_one")
-    left_only = merged[merged["_merge"] == "left_only"]
-    right_only = merged[merged["_merge"] == "right_only"]
-    both = merged[merged["_merge"] == "both"]
-    changes = []
-    compared_columns = [column for column in common_columns if column not in key_columns]
-    for column in compared_columns:
-        left_values = both[f"{column}__左側"]
-        right_values = both[f"{column}__右側"]
-        left_objects = left_values.astype("object")
-        right_objects = right_values.astype("object")
-        equal = left_objects.eq(right_objects).fillna(False) | (
-            left_objects.isna() & right_objects.isna())
-        for row_index in both.index[~equal]:
-            row = {key: both.at[row_index, key] for key in key_columns}
-            row.update({"欄位": column, "左側值": both.at[row_index, f"{column}__左側"],
-                        "右側值": both.at[row_index, f"{column}__右側"]})
-            changes.append(row)
-
-    def unmatched_records(frame, source_columns, side_suffix):
-        rename = {}
-        selected_columns = []
-        for column in source_columns:
-            merged_column = (column if column in key_columns or column not in common_columns
-                             else f"{column}__{side_suffix}")
-            if merged_column in frame.columns:
-                selected_columns.append(merged_column)
-                rename[merged_column] = column
-        return frame[selected_columns].rename(columns=rename).copy()
-
-    return {
-        "schema": schema, "method": f"依欄位比對：{', '.join(map(str, key_columns))}",
-        "left_only_count": len(left_only), "right_only_count": len(right_only),
-        "changed_cells": pd.DataFrame(changes),
-        "removed_rows": unmatched_records(left_only, left_columns, "左側"),
-        "added_rows": unmatched_records(right_only, right_columns, "右側"),
-    }
 
 
 def _persist_workspace(workspace_id):
@@ -501,14 +292,6 @@ def format_bytes(size):
         size /= 1024
 
 
-def saved_dataset_time(record):
-    value = record.get("saved_at")
-    try:
-        return datetime.fromisoformat(str(value)).strftime("%Y-%m-%d %H:%M")
-    except (TypeError, ValueError):
-        return datetime.fromtimestamp(record["modified"]).strftime("%Y-%m-%d %H:%M")
-
-
 def folder_size_bytes(folder):
     total = 0
     for path in Path(folder).rglob("*"):
@@ -529,47 +312,6 @@ def safe_output_child(path):
     except ValueError:
         return None
     return candidate if relative.parts else None
-
-
-def delete_saved_source(record):
-    source = safe_output_child(record.get("path", ""))
-    manifest = safe_output_child(record.get("manifest", ""))
-    if (source is None or manifest is None or manifest.name != "source.json"
-            or source.parent != manifest.parent or not source.is_file()):
-        raise ValueError("原始資料路徑不符合安全刪除條件。")
-    source.unlink()
-    manifest.unlink(missing_ok=True)
-
-
-def delete_saved_dataset(record):
-    """刪除來源資料或獨立保存的清洗資料，不移除其餘分析成果。"""
-    if record.get("kind") == "original":
-        delete_saved_source(record)
-        return
-    source = safe_output_child(record.get("path", ""))
-    if record.get("kind") == "cleaned_legacy":
-        if (source is None or source.name != "cleaned_data.csv"
-                or not source.parent.name.startswith("part_a_")
-                or not (source.parent / "cleaning_steps.json").is_file()
-                or not ((source.parent.parent / "workspace_state.json").is_file()
-                        or (source.parent.parent / "source.json").is_file())
-                or not source.is_file()):
-            raise ValueError("舊版清洗資料路徑不符合安全刪除條件。")
-        mark_cleaned_dataset_deleted(source.parent.parent, source.parent.name)
-        source.unlink()
-        return
-    manifest = safe_output_child(record.get("manifest", ""))
-    if (source is None or manifest is None or manifest.name != "dataset.json"
-            or source.parent != manifest.parent or source.name != record.get("name")
-            or "cleaned_datasets" not in source.parts or not source.is_file()):
-        raise ValueError("清洗資料路徑不符合安全刪除條件。")
-    mark_cleaned_dataset_deleted(manifest.parent.parent.parent, manifest.parent.name)
-    source.unlink()
-    manifest.unlink(missing_ok=True)
-    try:
-        source.parent.rmdir()
-    except OSError:
-        pass
 
 
 def delete_report_output(report_path):
@@ -708,7 +450,7 @@ with st.sidebar:
     if running_jobs:
         st.caption("背景工作執行中，完成後才能清空頁面狀態。")
     st.divider()
-    saved_datasets = discover_saved_datasets()
+    saved_datasets = dataset_management.discover_saved_datasets()
     data_mode = st.radio("資料來源", ["上傳新資料", "選擇已保存資料"],
                          index=1 if saved_datasets else 0,
                          key="data_source_mode", horizontal=True)
@@ -732,7 +474,7 @@ with st.sidebar:
             format_func=lambda path: (
                 f"{saved_options[path]['name']} · "
                 f"{format_bytes(saved_options[path]['size_bytes'])} · "
-                f"{saved_dataset_time(saved_options[path])}"
+                f"{dataset_management.saved_dataset_time(saved_options[path])}"
             ),
             key="saved_dataset_choice")
         saved_record = saved_options[selected_saved]
@@ -1177,7 +919,7 @@ def _pa_show_result(pa):
     rep = core.MemoryReport(output_path)
     part_a.write_log(rep, log, pa["df_before"], work, pa["target"])
     work.to_csv(output_path / "cleaned_data.csv", index=False, encoding="utf-8-sig")
-    saved_cleaned_path = persist_cleaned_dataset(
+    saved_cleaned_path = dataset_management.persist_cleaned_dataset(
         work, pa["source"], workspace_id, output_path.name)
     (output_path / "cleaning_steps.json").write_text(
         json.dumps(steps, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -1955,178 +1697,7 @@ elif page == MANAGEMENT_PAGE:
     datasets_tab, reports_tab = st.tabs(["原始與清洗資料", "分析報告與成果"])
 
     with datasets_tab:
-        saved_datasets = discover_saved_datasets()
-        data_manage_tab, data_compare_tab = st.tabs(["已保存資料", "兩份資料差異比對"])
-        with data_manage_tab:
-            st.subheader(f"已保存資料（{len(saved_datasets)}）")
-            st.caption("Part_a 清洗完成後會另存清洗後資料；刪除分析報告不會連帶移除這份資料。")
-            dataset_query = st.text_input("搜尋資料", key="manager_dataset_search",
-                                          placeholder="輸入完整或部分檔名、格式")
-            matching_datasets = [item for item in saved_datasets
-                                 if dataset_query.casefold() in
-                                 f"{item.get('name', '')} {item.get('source_name', '')} "
-                                 f"{item['path']}".casefold()]
-            if matching_datasets:
-                dataset_table = pd.DataFrame([{
-                    "類型": item["kind_label"],
-                    "檔名": item.get("name", Path(item["path"]).name),
-                    "來源檔名": item.get("source_name", ""),
-                    "格式": Path(item["path"]).suffix.lower(),
-                    "大小": format_bytes(item["size_bytes"]),
-                    "保存時間": item.get("saved_at", ""),
-                    "工作區": str(Path(item["path"]).parent.relative_to(OUTPUTS_ROOT)),
-                } for item in matching_datasets])
-                st.dataframe(dataset_table, use_container_width=True, hide_index=True)
-                dataset_options = {item["path"]: item for item in matching_datasets}
-                if st.session_state.get("manager_dataset_choice") not in dataset_options:
-                    st.session_state.pop("manager_dataset_choice", None)
-                selected_source = st.selectbox(
-                    "選擇要管理的資料", list(dataset_options),
-                    format_func=lambda path: (
-                        f"{dataset_options[path]['kind_label']}｜"
-                        f"{dataset_options[path].get('name', Path(path).name)} · "
-                        f"{format_bytes(dataset_options[path]['size_bytes'])} · "
-                        f"{saved_dataset_time(dataset_options[path])}"
-                    ),
-                    key="manager_dataset_choice",
-                )
-                record = dataset_options[selected_source]
-                st.code(str(Path(record["path"]).relative_to(OUTPUTS_ROOT)), language=None)
-                if record["kind"] == "original":
-                    st.caption("刪除只會移除保存的原始檔與來源索引；既有分析報告會保留。")
-                    delete_label = "刪除選取的原始資料"
-                    confirm_label = "原始資料"
-                else:
-                    st.caption("清洗後資料獨立保存；刪除不會移除原始資料或清洗報告。")
-                    delete_label = "刪除選取的清洗後資料"
-                    confirm_label = "清洗後資料"
-                source_confirm_key = "confirm_delete_source_" + hashlib.sha1(
-                    selected_source.encode("utf-8")
-                ).hexdigest()[:10]
-                source_confirmed = st.checkbox(
-                    f"確認刪除{confirm_label}「{record.get('name', Path(selected_source).name)}」",
-                    key=source_confirm_key,
-                )
-                if st.button(delete_label, disabled=not source_confirmed,
-                             key="delete_managed_source", type="secondary"):
-                    try:
-                        if record["kind"] == "original":
-                            st.session_state.setdefault("_deleted_source_fingerprints", set()).add(
-                                record.get("fingerprint")
-                            )
-                        delete_saved_dataset(record)
-                        st.session_state.setdefault(
-                            "_pending_management_widget_clear", []
-                        ).append(source_confirm_key)
-                        st.success(f"{confirm_label}已刪除；其他資料與成果保留。")
-                        st.rerun()
-                    except (OSError, ValueError) as error:
-                        st.error(f"刪除失敗：{error}")
-            else:
-                st.info("沒有符合搜尋條件的已保存資料。")
-
-        with data_compare_tab:
-            st.subheader("兩份資料差異比對")
-            if len(saved_datasets) < 2:
-                st.info("至少保存兩份資料後，才能進行比對。清洗後資料會自動出現在這裡。")
-            else:
-                compare_options = {item["path"]: item for item in saved_datasets}
-                compare_paths = list(compare_options)
-                for key in ("manager_compare_left", "manager_compare_right"):
-                    if st.session_state.get(key) not in compare_options:
-                        st.session_state.pop(key, None)
-                compare_label = lambda path: (
-                    f"{compare_options[path]['kind_label']}｜"
-                    f"{compare_options[path].get('name', Path(path).name)} · "
-                    f"{format_bytes(compare_options[path]['size_bytes'])} · "
-                    f"{saved_dataset_time(compare_options[path])}"
-                )
-                left_col, right_col = st.columns(2)
-                with left_col:
-                    left_path = st.selectbox("資料 A", compare_paths,
-                                             format_func=compare_label,
-                                             key="manager_compare_left")
-                with right_col:
-                    default_right = min(1, len(compare_paths) - 1)
-                    right_path = st.selectbox("資料 B", compare_paths,
-                                              index=default_right,
-                                              format_func=compare_label,
-                                              key="manager_compare_right")
-                if left_path == right_path:
-                    st.warning("請選擇兩份不同的資料。")
-                else:
-                    left_record, right_record = compare_options[left_path], compare_options[right_path]
-                    try:
-                        left_df = read_saved_dataset_cached(
-                            left_path, left_record["modified"], left_record["size_bytes"])
-                        right_df = read_saved_dataset_cached(
-                            right_path, right_record["modified"], right_record["size_bytes"])
-                        common_columns = [column for column in left_df.columns
-                                          if column in set(right_df.columns)]
-                        likely_keys = []
-                        for column in common_columns:
-                            normalized = str(column).strip().casefold()
-                            looks_like_key = (normalized in {"id", "record_id", "row_id", "key"}
-                                              or normalized.endswith(("_id", " id")))
-                            if (looks_like_key and left_df[column].notna().all()
-                                    and right_df[column].notna().all()
-                                    and left_df[column].is_unique and right_df[column].is_unique):
-                                likely_keys.append(column)
-                        if "manager_compare_keys" in st.session_state:
-                            st.session_state["manager_compare_keys"] = [
-                                column for column in st.session_state["manager_compare_keys"]
-                                if column in common_columns
-                            ]
-                        key_columns = st.multiselect(
-                            "比對鍵欄位（可複選；留空時以整列內容比對並忽略列順序）",
-                            common_columns, default=likely_keys[:1],
-                            key="manager_compare_keys",
-                        )
-                        if st.button("開始比對", type="primary", key="run_dataset_comparison"):
-                            if len(left_df.columns) != len(set(left_df.columns)) or \
-                                    len(right_df.columns) != len(set(right_df.columns)):
-                                st.error("資料含重複欄名，請先整理欄名後再比較。")
-                            else:
-                                comparison = compare_saved_dataframes(
-                                    left_df, right_df, key_columns)
-                                if comparison.get("error"):
-                                    st.error(comparison["error"])
-                                else:
-                                    st.caption(f"比對方式：{comparison['method']}")
-                                    st.write({
-                                        "資料 A 列數": len(left_df), "資料 B 列數": len(right_df),
-                                        "資料 A 欄數": len(left_df.columns),
-                                        "資料 B 欄數": len(right_df.columns),
-                                        "A 有、B 沒有的資料列": comparison["left_only_count"],
-                                        "B 有、A 沒有的資料列": comparison["right_only_count"],
-                                        "值不同的儲存格": len(comparison["changed_cells"]),
-                                    })
-                                    schema = comparison["schema"]
-                                    schema_col_a, schema_col_b = st.columns(2)
-                                    with schema_col_a:
-                                        st.write("**A 獨有欄位**", schema["左側獨有欄位"] or "無")
-                                        st.write("**B 獨有欄位**", schema["右側獨有欄位"] or "無")
-                                    with schema_col_b:
-                                        st.write("**共同欄位數**", len(schema["共同欄位"]))
-                                        if schema["欄位型別不同"]:
-                                            st.write("**型別不同的欄位**")
-                                            st.dataframe(pd.DataFrame(schema["欄位型別不同"]),
-                                                         use_container_width=True, hide_index=True)
-                                    if not key_columns:
-                                        st.info("未選比對鍵時，整列比對會忽略列順序；任何欄位值變更會呈現為一列移除及一列新增。")
-                                    for title, frame in (
-                                        ("值不同的欄位與儲存格", comparison["changed_cells"]),
-                                        ("只出現在資料 A 的鍵值", comparison["removed_rows"]),
-                                        ("只出現在資料 B 的鍵值", comparison["added_rows"]),
-                                    ):
-                                        if not frame.empty:
-                                            with st.expander(f"{title}（{len(frame):,}）"):
-                                                st.dataframe(frame.head(500), use_container_width=True,
-                                                             hide_index=True)
-                                                if len(frame) > 500:
-                                                    st.caption("畫面最多顯示前 500 筆。")
-                    except (OSError, ValueError, TypeError, pd.errors.ParserError) as error:
-                        st.error(f"讀取資料或比對失敗：{error}")
+        dataset_management.render_saved_dataset_manager()
 
     with reports_tab:
         reports_for_management = discover_saved_reports()
