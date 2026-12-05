@@ -309,6 +309,34 @@ def format_bytes(size):
         size /= 1024
 
 
+def compact_middle(value, max_chars=20):
+    """保留字串頭尾，中段以 ... 收合，便於窄欄位辨識。"""
+    value = str(value)
+    if len(value) <= max_chars:
+        return value
+    if max_chars <= 3:
+        return "." * max_chars
+    remaining = max_chars - 3
+    head = (remaining + 1) // 2
+    tail = remaining // 2
+    return f"{value[:head]}...{value[-tail:]}"
+
+
+def compact_filename(filename, max_chars=20):
+    """修剪長檔名時保留副檔名與檔名頭尾。"""
+    filename = str(filename)
+    suffix = Path(filename).suffix
+    if len(filename) <= max_chars:
+        return filename
+    stem = filename[:-len(suffix)] if suffix else filename
+    available = max_chars - len(suffix) - 3
+    if available < 2:
+        return compact_middle(filename, max_chars)
+    head = (available + 1) // 2
+    tail = available // 2
+    return f"{stem[:head]}...{stem[-tail:]}{suffix}"
+
+
 def folder_size_bytes(folder):
     total = 0
     for path in Path(folder).rglob("*"):
@@ -417,9 +445,17 @@ for item in history_reports:
     relative = report_path.relative_to(OUTPUTS_ROOT)
     dataset_part = relative.parent.parent.name or relative.parent.name
     run_part = relative.parent.name
+    step_name = run_part.split("_")[0]
+    step_labels = {"part1": "P1", "part_a": "Pa", "part_b": "Pb", "part2": "P2",
+                   "part3": "P3", "part4": "P4", "part5": "P5", "prediction": "預測"}
+    step_label = step_labels.get(step_name, compact_middle(step_name, 5))
+    remaining_run_name = run_part[len(step_name):]
+    if step_name == "part4" and remaining_run_name.startswith(("_classification", "_regression")):
+        step_label = "P4C" if "classification" in remaining_run_name else "P4R"
+    run_suffix = (run_part[-4:]
+                  if any(char.isdigit() for char in remaining_run_name) else "")
     sidebar_report_labels[item["path"]] = (
-        f"{dataset_part[-12:]} · {run_part} · {report_path.name} · "
-        f"{datetime.fromtimestamp(item['modified']):%m-%d %H:%M}"
+        f"{compact_middle(dataset_part, 13)} · {step_label}{run_suffix}"
     )
 if st.session_state.get("history_report_choice") not in set(history_report_labels):
     st.session_state.pop("history_report_choice", None)
@@ -468,9 +504,9 @@ with st.sidebar:
         if uploaded is not None:
             try:
                 if persist_uploaded_source(uploaded):
-                    st.caption("已在本機工作區保存來源檔，可於日後從「已保存資料」選回。")
+                    st.caption(f"已保存完整檔名：{uploaded.name}；可日後從「已保存資料」選回。")
                 else:
-                    st.caption("此檔案的保存副本已刪除；清除上傳後再上傳即可重新保存。")
+                    st.caption(f"「{uploaded.name}」的保存副本已刪除；清除上傳後再上傳即可重新保存。")
             except OSError as error:
                 st.warning(f"來源檔未能保存：{error}")
     elif saved_datasets:
@@ -479,11 +515,14 @@ with st.sidebar:
             st.session_state.pop("saved_dataset_choice", None)
         selected_saved = st.selectbox(
             "已保存的原始資料", list(saved_options),
-            format_func=lambda path: (f"{Path(path).parent.name[-10:]} · "
-                                      f"{saved_options[path]['name']}"),
+            format_func=lambda path: (
+                f"{compact_filename(saved_options[path]['name'], 19)} · "
+                f"{Path(path).parent.name[-4:]}"
+            ),
             key="saved_dataset_choice")
         saved_record = saved_options[selected_saved]
         uploaded = SavedUpload(selected_saved, saved_record["name"])
+        st.caption(f"完整檔名：{saved_record['name']}")
     else:
         uploaded = None
         st.info("目前沒有保存的資料檔。上傳資料後會保存於本機 outputs/web 工作區。")
@@ -512,6 +551,9 @@ with st.sidebar:
                                           else sidebar_report_labels[path]),
                 key="history_report_choice",
             )
+            selected_history_path = st.session_state.get("history_report_choice")
+            if selected_history_path:
+                st.caption(f"已選：{Path(selected_history_path).name}")
             st.button("開啟所選報告", on_click=_open_history_report,
                       disabled=not st.session_state.get("history_report_choice"),
                       use_container_width=True)
