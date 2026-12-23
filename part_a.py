@@ -120,7 +120,8 @@ def make_entry(step, column, detail, rows_affected, before="-", after="-"):
 # 2. 單一步驟的套用（互動與重播共用同一套邏輯）
 # ============================================================
 
-def apply_step(df, step, target):
+def apply_step(df, step, target, fit_df=None):
+    # fit_df：參數（中位數/眾數/IQR 界線）只用 fit_df 估計，避免切分前全資料洩漏
     """套用一個清理步驟，回傳 (新 DataFrame, 紀錄項目)。"""
     col = step.get("column")
     kind = step["type"]
@@ -204,11 +205,11 @@ def apply_step(df, step, target):
         if action == "impute_median":
             if not pd.api.types.is_numeric_dtype(df[col]):
                 return df, make_entry(kind, col, "略過：非數值欄位不可用中位數", 0)
-            value = df[col].median()
+            value = (fit_df if fit_df is not None and col in fit_df else df)[col].median()
             df[col] = df[col].fillna(value)
             return df, make_entry(kind, col, f"中位數補值（{value:.4f}）", n_missing)
         if action == "impute_mode":
-            mode = df[col].mode(dropna=True)
+            mode = (fit_df if fit_df is not None and col in fit_df else df)[col].mode(dropna=True)
             if mode.empty:
                 return df, make_entry(kind, col, "略過：無有效眾數", 0)
             df[col] = df[col].fillna(mode.iloc[0])
@@ -224,7 +225,8 @@ def apply_step(df, step, target):
     if kind == "outlier":
         action = step["action"]
         s = pd.to_numeric(df[col], errors="coerce")
-        q1, q3 = s.quantile(0.25), s.quantile(0.75)
+        fit_s = pd.to_numeric(fit_df[col], errors="coerce") if fit_df is not None and col in fit_df else s
+        q1, q3 = fit_s.quantile(0.25), fit_s.quantile(0.75)
         iqr = q3 - q1
         lower, upper = q1 - IQR_MULTIPLIER * iqr, q3 + IQR_MULTIPLIER * iqr
         mask = ((s < lower) | (s > upper)).fillna(False)
@@ -248,11 +250,11 @@ def apply_step(df, step, target):
     raise ValueError(f"未知的清理步驟：{kind} / {action if 'action' in step else ''}")
 
 
-def apply_plan(df, steps, target):
-    """依序套用 JSON 中的所有步驟（重播用）。"""
+def apply_plan(df, steps, target, fit_df=None):
+    """依序套用 JSON 中的所有步驟（重播用）；fit_df 給定時參數只用 fit_df 估計。"""
     log = []
     for step in steps:
-        df, entry = apply_step(df, step, target)
+        df, entry = apply_step(df, step, target, fit_df=fit_df)
         log.append(entry)
     return df, log
 

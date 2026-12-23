@@ -25,7 +25,8 @@ from datetime import datetime
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from common import suggest_excluded_columns, text_columns_to_review, ask_multi_choice_default
+from sklearn.model_selection import train_test_split, GroupShuffleSplit
 
 from common import (
     ReportWriter, load_data, format_table, section,
@@ -57,6 +58,7 @@ ZERO_REPLACEMENT = 0.0001
 # 切分方式
 SPLIT_METHOD_OPTIONS = [
     ("隨機切分（分類時依 Target 分層抽樣）", "random"),
+    ("依群組切分（同一群組不跨訓練/測試，如同一個體多次紀錄）", "group"),
     ("依時間切分：依比例（時間較早者為訓練、較晚者為測試）", "time_ratio"),
     ("依時間切分：依截止點（時間早於截止點者為訓練，其餘為測試）", "time_cutoff"),
 ]
@@ -576,8 +578,13 @@ def interactive_choices(df, preset=None):
         id_cols = list(dict.fromkeys(id_cols))
         print(f"ID／Leakage 欄位沿用共用設定（不作為特徵）：{', '.join(id_cols) or '無'}")
     else:
-        id_cols = ask_multi_choice(
-            "請選擇 ID 欄位（可多選；選取者不作為特徵，也不輸出，直接 Enter 表示無）：", id_candidates)
+        suggested_ids, id_reasons = suggest_excluded_columns(df, id_candidates)
+        for col, count in text_columns_to_review(
+                df, [c for c in id_candidates if c not in suggested_ids]):
+            print(f"提醒：字串欄位「{col}」有 {count:,} 種值，若為 ID 或不需要，請在下一步排除（否則會產生大量類別欄位）。")
+        id_cols = ask_multi_choice_default(
+            "請選擇 ID 欄位（選取者不作為特徵，也不輸出）。系統已先預設排除以下欄位，可自行修改：",
+            id_candidates, suggested_ids, id_reasons)
 
     if split_method == "none":
         idx_tr = np.arange(len(df))
@@ -585,12 +592,15 @@ def interactive_choices(df, preset=None):
     elif split_method == "random":
         split_size = SPLIT_OPTIONS[split_label]
         strat = df[target].astype(str) if task_type == "classification" else None
+        # 分層切分失敗時不默默改用非分層切分（違反規格）；直接說明原因，讓使用者調整。
         try:
             idx_tr, idx_te = train_test_split(np.arange(len(df)), test_size=split_size,
                                               random_state=RANDOM_STATE, stratify=strat)
-        except ValueError:
-            idx_tr, idx_te = train_test_split(np.arange(len(df)), test_size=split_size,
-                                              random_state=RANDOM_STATE)
+        except ValueError as exc:
+            raise ValueError(
+                f"無法進行分層切分（{exc}）。請增加少數類別資料、減少類別數，"
+                "或調整切分比例後再執行。"
+            ) from exc
     else:
         split_size = SPLIT_OPTIONS[split_label]
         idx_tr, idx_te, _ = time_split_indices(
@@ -731,6 +741,9 @@ def time_split_indices(df, choices, test_size, report=None):
 
 
 def standardize(df, choices, report=None):
+    df = df.copy().reset_index(drop=True)
+    if "_orig_id" not in df.columns:
+        df["_orig_id"] = np.arange(len(df))
     target = choices.get("target")
     if target is not None and df[target].isna().any():
         raise ValueError(f"Target「{target}」有缺失值，請先以 Part 0 處理後再執行。")
@@ -772,6 +785,21 @@ def standardize(df, choices, report=None):
         idx_tr, idx_te = train_test_split(
             np.arange(len(df)), test_size=test_size,
             random_state=RANDOM_STATE, stratify=stratify)
+    elif method == "group":
+        test_size = SPLIT_OPTIONS[choices["split_label"]]
+        group_col = choices.get("group_col")
+        if not group_col or group_col not in df.columns:
+            raise ValueError("依群組切分需選擇群組欄位（如個體 ID）。")
+        groups = df[group_col].astype(str)
+        if groups.nunique() < 2:
+            raise ValueError(f"群組欄位「{group_col}」只有 1 個群組，無法切分。")
+        splitter = GroupShuffleSplit(n_splits=1, test_size=test_size,
+                                     random_state=RANDOM_STATE)
+        idx_tr, idx_te = next(splitter.split(df, groups=groups))
+        if report is not None:
+            overlap = set(groups.iloc[idx_tr]) & set(groups.iloc[idx_te])
+            report.write(f"依群組切分（{group_col}）：訓練 {len(idx_tr):,} 筆／測試 {len(idx_te):,} 筆，"
+                         f"群組重疊 {len(overlap)}（應為 0）。")
     else:
         test_size = SPLIT_OPTIONS[choices["split_label"]]
         idx_tr, idx_te, n_bad = time_split_indices(df, choices, test_size, report)
@@ -780,6 +808,17 @@ def standardize(df, choices, report=None):
                          "已排除於訓練與測試之外。")
     train_raw = df.iloc[idx_tr].reset_index(drop=True)
     test_raw = df.iloc[idx_te].reset_index(drop=True)
+    plan = choices.get("cleaning_plan")
+    if plan:
+        # Part_a 清洗計畫：決策可看全資料，參數（填補值/IQR 界線）只用訓練集估計
+        import part_a as _part_a
+        train_raw, _ = _part_a.apply_plan(train_raw.copy(), plan, target, fit_df=train_raw)
+        if len(test_raw):
+            test_raw, _ = _part_a.apply_plan(test_raw.copy(), plan, target, fit_df=train_raw)
+        train_raw = train_raw.reset_index(drop=True)
+        test_raw = test_raw.reset_index(drop=True)
+        if report is not None:
+            report.write("清洗計畫已於切分後套用：填補值與離群界線只用訓練集估計，測試集僅套用。")
     if choices.get("task_type") == "classification":
         train_classes = set(train_raw[target].astype(str).unique())
         test_classes = set(test_raw[target].astype(str).unique())
@@ -805,7 +844,9 @@ def standardize(df, choices, report=None):
     # 以便報告仍能說明每一類欄位的排除原因。
     id_cols = set(choices.get("id_cols", []))
     leakage_cols = set(choices.get("leakage_cols", []))
-    excluded_features = id_cols | leakage_cols
+    excluded_features = id_cols | leakage_cols | {"_orig_id"}
+    if choices.get("group_col"):
+        excluded_features = excluded_features | {choices["group_col"]}
     numeric = [c for c in numeric if c not in excluded_features]
     categorical = [c for c in categorical if c not in excluded_features]
     out_tr, out_te = {}, {}
@@ -814,6 +855,11 @@ def standardize(df, choices, report=None):
     fitted, log_rows, cat_info = {}, [], {}
 
     for col in df.columns:
+        if col == "_orig_id":
+            # 原始列編號：保留在輸出供 Part 4 分組 CV，不作為特徵
+            out_tr[col] = train_raw[col].reset_index(drop=True)
+            out_te[col] = test_raw[col].reset_index(drop=True)
+            continue
         if col in dropped_constant or col in excluded_features:
             continue
         if col == target or (col not in numeric and col not in categorical):
@@ -823,6 +869,17 @@ def standardize(df, choices, report=None):
 
         if col in numeric:
             c = choices["numeric"][col]
+            # log／sqrt 只能用於非負資料；以訓練集判斷，避免靜默產生 NaN。
+            if not transform_allowed(train_raw[col], c["transform"]):
+                raise ValueError(
+                    f"欄位「{col}」的訓練集含負值，不能使用「{METHOD_NAME[c['transform']]}」。"
+                    "請在 Part_b 改選「不轉換」或其他方式。"
+                )
+            if report is not None and not transform_allowed(test_raw[col], c["transform"]):
+                neg_test = int((test_raw[col].dropna() < 0).sum())
+                if neg_test:
+                    report.write(f"提醒：欄位「{col}」測試集有 {neg_test:,} 筆負值，"
+                                 f"套用「{METHOD_NAME[c['transform']]}」後將成為 NaN。")
             tr_t = transform_values(train_raw[col], c["transform"])
             te_t = transform_values(test_raw[col], c["transform"])
             params = fit_scale(tr_t, c["scale"])

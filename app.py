@@ -35,7 +35,10 @@ import part_4_classification
 import part_4_regression
 import progress
 import dataset_management
-from common import load_data, safe_path_component  # noqa: F401  (保留，供之後擴充)
+from common import (  # noqa: F401
+    load_data, safe_path_component,
+    suggest_excluded_columns, text_columns_to_review,
+)
 
 st.set_page_config(page_title="資料分析工具", layout="wide")
 
@@ -676,15 +679,9 @@ if raw_df is not None:
         st.info(f"目前資料來源：{source_text}\n\n列數 {len(raw_df):,}；欄數 {raw_df.shape[1]:,}")
 
 
-def suggested_id_columns(columns):
-    """以常見欄名提示 ID 欄位；使用者仍可在多選欄位中修改。"""
-    id_tokens = {"id", "uuid", "guid", "識別碼", "編號"}
-    suggestions = []
-    for column in columns:
-        normalized = str(column).lower().replace("-", "_").replace(" ", "_")
-        if any(token in id_tokens for token in normalized.split("_")):
-            suggestions.append(column)
-    return suggestions
+def suggested_id_columns(df, columns):
+    """建議預設排除的 ID／時間欄位（共用 common.suggest_excluded_columns）；使用者仍可修改。"""
+    return suggest_excluded_columns(df, columns)[0]
 
 
 def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
@@ -720,7 +717,7 @@ def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
         if "shared_id_cols" not in st.session_state:
             initial_ids = saved.get("id_cols")
             if initial_ids is None:
-                initial_ids = suggested_id_columns(feature_pool)
+                initial_ids = suggested_id_columns(df, feature_pool)
             st.session_state["shared_id_cols"] = [c for c in initial_ids if c in feature_pool]
         else:
             st.session_state["shared_id_cols"] = [
@@ -729,6 +726,11 @@ def shared_setup_widgets(df, need_task=True, need_id=True, task_options=None):
         setup["id_cols"] = st.multiselect(
             "ID 欄位（不作為特徵）", feature_pool, key="shared_id_cols",
         )
+        review_cols = text_columns_to_review(
+            df, [c for c in feature_pool if c not in setup["id_cols"]])
+        if review_cols:
+            st.warning("以下字串欄位唯一值多（可能是 ID），若不需要請加入上方的 ID 欄位："
+                       + "、".join(f"{c}（{n:,} 種）" for c, n in review_cols))
         remaining = [c for c in feature_pool if c not in setup["id_cols"]]
         if "shared_leakage_cols" not in st.session_state:
             st.session_state["shared_leakage_cols"] = [
@@ -913,6 +915,7 @@ def _pa_set_use():
 
 def _pa_show_result(pa):
     work, steps, log = pa["result"]
+    st.session_state["cleaning_steps"] = steps
     if not pa.get("output_dir"):
         pa["output_dir"] = str(core.new_persistent_output_dir("part_a", workspace_id))
     output_path = Path(pa["output_dir"])
@@ -921,8 +924,22 @@ def _pa_show_result(pa):
     work.to_csv(output_path / "cleaned_data.csv", index=False, encoding="utf-8-sig")
     saved_cleaned_path = dataset_management.persist_cleaned_dataset(
         work, pa["source"], workspace_id, output_path.name)
+    cleaning_history = {
+        "source_name": pa["source"],
+        "target": pa["target"],
+        "before_rows": len(pa["df_before"]),
+        "after_rows": len(work),
+        "before_columns": pa["df_before"].shape[1],
+        "after_columns": work.shape[1],
+        "actions": log,
+    }
     (output_path / "cleaning_steps.json").write_text(
         json.dumps(steps, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    history_json = json.dumps(cleaning_history, ensure_ascii=False, indent=2, default=str)
+    (output_path / "cleaning_history.json").write_text(history_json, encoding="utf-8")
+    if saved_cleaned_path:
+        (saved_cleaned_path.parent / "cleaning_history.json").write_text(
+            history_json, encoding="utf-8")
     (output_path / "cleaning_log.txt").write_text(rep.text(), encoding="utf-8")
     st.subheader("清洗結果")
     before_n = len(pa["df_before"])
@@ -1326,13 +1343,17 @@ elif page.startswith("Part_b"):
             split_label, split_method = "不切分", "none"
         else:
             split_label = st.radio("切分比例", list(SPLIT_CHOICES.keys()), horizontal=True)
-            split_method = st.radio("切分方式", ["random", "time_ratio", "time_cutoff"],
+            split_method = st.radio("切分方式", ["random", "group", "time_ratio", "time_cutoff"],
                                     format_func=lambda v: {"random": "隨機（分層）",
+                                                           "group": "依群組（同群組不跨集）",
                                                            "time_ratio": "依時間比例（不切斷同一時間點）",
                                                            "time_cutoff": "依時間截止點"}[v],
                                     horizontal=True)
-        time_col, cutoff = None, None
-        if split_method not in ("random", "none"):
+        time_col, cutoff, group_col = None, None, None
+        if split_method == "group":
+            group_col = st.selectbox("群組欄位（如個體 ID，同一群組不跨訓練/測試）",
+                                     [c for c in raw_df.columns if c != setup["target"]])
+        if split_method in ("time_ratio", "time_cutoff"):
             time_col = st.selectbox("時間欄位", [c for c in raw_df.columns if c != setup["target"]])
             if split_method == "time_cutoff":
                 cutoff = st.text_input("截止點（早於此者為訓練，之後為測試）")
@@ -1419,12 +1440,16 @@ elif page.startswith("Part_b"):
                 "target": setup["target"], "task_type": setup.get("task_type", "classification"),
                 "split_label": split_label, "split_method": split_method,
                 "time_col": time_col, "cutoff": cutoff or None, "imbalance": imbalance,
+                "group_col": group_col,
                 "id_cols": setup["id_cols"], "leakage_cols": setup["leakage_cols"],
                 "numeric": numeric, "categorical": {},
             }
             with st.spinner("處理中……"):
                 try:
-                    result = core.run_part_b(raw_df, choices, uploaded.name,
+                    plan_steps = st.session_state.get("cleaning_steps") if use_cleaned else None
+                    if plan_steps:
+                        choices["cleaning_plan"] = plan_steps
+                    result = core.run_part_b(uploaded_df if plan_steps else raw_df, choices, uploaded.name,
                                              workspace_id=workspace_id)
                     train_df = pd.read_csv(result["train_path"])
                     test_df = (pd.read_csv(result["test_path"])
@@ -1516,13 +1541,19 @@ elif page.startswith("Part 3"):
                                          step=1, key="p3_dbscan_min_samples")
             clustering_params = {"n_clusters": int(cluster_count), "eps": float(dbscan_eps),
                                  "min_samples": int(dbscan_min)}
-        with st.expander("模型參數（可選；預設值通常已足夠）"):
-            st.caption("調整後只套用於本次比較。請依訓練集的結果決定，不要依測試結果挑選。")
-            for name in selected:
-                st.markdown(f"**{name}**")
-                params = {spec["name"]: p3_param_input(task, name, spec)
-                          for spec in schema.get(name, [])}
-                overrides[name] = {"params": params}
+        with st.expander("模型參數（進階；預設不調整）"):
+            # 預設不勾選：一律使用課堂預設參數，不送出任何覆寫值。
+            adjust_params = st.checkbox("調整模型參數（不勾選則使用預設值）",
+                                        value=False, key="p3_adjust_params")
+            if adjust_params:
+                st.caption("調整後只套用於本次比較。請依訓練集的結果決定，不要依測試結果挑選。")
+                for name in selected:
+                    st.markdown(f"**{name}**")
+                    params = {spec["name"]: p3_param_input(task, name, spec)
+                              for spec in schema.get(name, [])}
+                    overrides[name] = {"params": params}
+            else:
+                st.caption("目前使用預設參數。")
         rows3 = len(st.session_state["partb"]["train"]) if use_partb else len(raw_df)
         slow_warning(rows3, selected)
         if job_busy():
@@ -1577,13 +1608,22 @@ elif page.startswith("Part 4"):
                          + "）。請回 Part_b 重新產生切分資料，或改用自行上傳的訓練／測試檔。")
             time_col = st.session_state["partb"]["choices"].get("time_col")
             excluded_features = [time_col] if time_col in tr.columns else []
+            excluded_features += [c for c in suggest_excluded_columns(
+                tr, [c for c in tr.columns if c not in (target, time_col)])[0]]
             if excluded_features:
                 st.caption(f"依 Part_b 設定，時間切分欄位「{time_col}」不會作為模型特徵。")
         else:
+            p4_candidates = [c for c in tr.columns if c != target]
+            p4_suggested = suggest_excluded_columns(tr, p4_candidates)[0]
             excluded_features = st.multiselect(
-                "不納入模型的欄位（例如 ID、日期或疑似 Leakage）",
-                [c for c in tr.columns if c != target], key="p4_excluded_features",
+                "不納入模型的欄位（例如 ID、日期或疑似 Leakage；已預設 ID／日期類欄位）",
+                p4_candidates, default=p4_suggested, key="p4_excluded_features",
             )
+            p4_review = text_columns_to_review(
+                tr, [c for c in p4_candidates if c not in excluded_features])
+            if p4_review:
+                st.warning("以下字串欄位唯一值多（可能是 ID），若不需要請加入上方的排除欄位："
+                           + "、".join(f"{c}（{n:,} 種）" for c, n in p4_review))
         feature_pool = [c for c in tr.columns
                         if c != target and c not in excluded_features]
         numeric_features = [c for c in tr.columns

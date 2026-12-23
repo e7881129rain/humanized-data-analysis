@@ -30,9 +30,10 @@ import json
 
 import numpy as np
 import pandas as pd
+from common import suggest_excluded_columns, text_columns_to_review, ask_multi_choice_default
 import joblib
 
-from sklearn.model_selection import GridSearchCV, KFold
+from sklearn.model_selection import GridSearchCV, KFold, GroupKFold
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.neural_network import MLPRegressor
 from sklearn.tree import DecisionTreeRegressor
@@ -98,7 +99,7 @@ def make_catalog():
         },
         "Decision Tree": {
             "build": lambda: DecisionTreeRegressor(
-                criterion="squared_error", max_depth=5, min_samples_leaf=1, random_state=None),
+                criterion="squared_error", max_depth=5, min_samples_leaf=1, random_state=RANDOM_STATE),
             "grid": {"max_depth": [3, 5, 10, None], "min_samples_leaf": [1, 5, 10, 20]},
             "note": "單一決策樹",
             "available": True,
@@ -195,8 +196,13 @@ def choose_exclusions(train_head, target, part_b_choices, report):
         excluded.append(time_col)
         report.write(f"時間欄位「{time_col}」沿用 Part_b 的設定，已排除（只用於切分，不作為特徵）。")
     remaining = [c for c in candidates if c not in excluded]
-    extra = ask_multi_choice(
-        "請選擇要額外排除的數值或類別欄位（可多選；直接 Enter 表示不排除）：", remaining)
+    suggested, reasons = suggest_excluded_columns(train_head, remaining)
+    for col, count in text_columns_to_review(
+            train_head, [c for c in remaining if c not in suggested]):
+        report.write(f"提醒：字串欄位「{col}」唯一值多，若為 ID 或不需要，請排除（否則會產生大量類別欄位）。")
+    extra = ask_multi_choice_default(
+        "請選擇要額外排除的欄位（系統已先預設排除 ID 類欄位，可自行修改）：",
+        remaining, suggested, reasons)
     return excluded + [c for c in extra if c not in excluded]
 
 
@@ -222,7 +228,7 @@ def load_split(train_path, test_path, target, report, user_excluded=()):
     if not pd.api.types.is_numeric_dtype(train[target]):
         raise ValueError(f"Target「{target}」不是數值欄位，迴歸無法使用。")
 
-    features = [c for c in train.columns if c != target]
+    features = [c for c in train.columns if c != target and c != "_orig_id"]
     allowed_features = [c for c in features if c not in user_excluded]
     numeric = [c for c in allowed_features
                if pd.api.types.is_numeric_dtype(train[c])
@@ -254,7 +260,12 @@ def load_split(train_path, test_path, target, report, user_excluded=()):
     ))
     report.write("說明：數值缺失以訓練 fold 的中位數補值；類別缺失以訓練 fold 的眾數補值，再做 One-Hot。"
                  "測試集與新資料只套用訓練資料學到的轉換；未知類別會忽略為全 0。")
-    return X_train, y_train, X_test, y_test, numeric, categorical, allowed_features
+    groups = None
+    if "_orig_id" in train.columns:
+        g = train.loc[X_train.index, "_orig_id"]
+        if g.duplicated().any():
+            groups = g.to_numpy()  # 過採樣複製品：CV 以原始列分組，防跨 fold 洩漏
+    return X_train, y_train, X_test, y_test, numeric, categorical, allowed_features, groups
 
 
 # ============================================================
@@ -345,7 +356,7 @@ def apply_model_overrides(catalog, overrides, report):
 
 
 def train_model(entry, X_train, y_train, use_grid, numeric_columns,
-                categorical_columns):
+                categorical_columns, groups=None):
     pipe = build_pipeline(entry["build"](), numeric_columns, categorical_columns)
     if not use_grid:
         pipe.fit(X_train, y_train)
@@ -354,12 +365,13 @@ def train_model(entry, X_train, y_train, use_grid, numeric_columns,
     if n_splits < 2:
         raise ValueError("迴歸 GridSearchCV 至少需要 2 筆訓練資料。")
     grid = {f"model__{k}": v for k, v in entry["grid"].items()}
-    cv = KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+    cv = (GroupKFold(n_splits=min(n_splits, len(set(groups)))) if groups is not None
+          else KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE))
     needs_dense = any(step_name == "dense" for step_name, _ in pipe.steps)
     search = GridSearchCV(pipe, grid, cv=cv,
                           scoring="neg_root_mean_squared_error",
                           n_jobs=1 if needs_dense else -1, error_score="raise")
-    search.fit(X_train, y_train)
+    search.fit(X_train, y_train, groups=groups)
     return search.best_estimator_, {
         "best_params": {k.replace("model__", ""): v for k, v in search.best_params_.items()},
         "cv_rmse": float(-search.best_score_),
@@ -410,7 +422,7 @@ def run_part4_regression(train_path, test_path, target, user_excluded, catalog,
                          preprocessing=None):
     """Part 4 迴歸正式訓練與測試（不含問答）。回傳 dict：ok、comparison、features。"""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    X_train, y_train, X_test, y_test, numeric, categorical, features = load_split(
+    X_train, y_train, X_test, y_test, numeric, categorical, features, groups = load_split(
         train_path, test_path, target, report, user_excluded)
 
     rows, comparison = [], []
@@ -418,7 +430,7 @@ def run_part4_regression(train_path, test_path, target, user_excluded, catalog,
         report.write(f"\n訓練中：{name} ...")
         progress.step(f"訓練：{name}")
         pipe, search_info = train_model(
-            catalog[name], X_train, y_train, use_grid, numeric, categorical,
+            catalog[name], X_train, y_train, use_grid, numeric, categorical, groups=groups,
         )
         if search_info:
             report.write(f"GridSearchCV 最佳參數：{search_info['best_params']}")

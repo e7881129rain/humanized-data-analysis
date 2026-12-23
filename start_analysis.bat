@@ -14,5 +14,5 @@ if errorlevel 1 (
   exit /b 1
 )
 start "" /min cmd /c "timeout /t 5 /nobreak >nul & start msedge --app=http://localhost:8501"
-%PY% -m streamlit run app.py --server.headless true
+%PY% -m streamlit run app.py --server.headless true --server.address 127.0.0.1
 pause

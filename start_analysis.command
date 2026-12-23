@@ -31,4 +31,4 @@ fi
 ( sleep 5 && open "http://localhost:8501" ) &
 
 echo "啟動中。要停止程式，直接關閉此視窗或按 Ctrl+C。"
-"$PY" -m streamlit run app.py --server.headless true
+"$PY" -m streamlit run app.py --server.headless true --server.address 127.0.0.1
