@@ -367,6 +367,80 @@ def ask_multi_choice(prompt, options, allow_empty=True):
     return [options[i] for i in ask_multi_choice_index(prompt, options, allow_empty)]
 
 
+# ============================================================
+# ID／時間欄位建議與高基數提醒（Part_b、Part 3、Part 4 共用）
+# ============================================================
+
+ID_NAME_TOKENS = {"id", "uuid", "guid", "key", "code", "iso3", "識別碼", "編號", "流水號"}
+
+
+def _name_tokens(name):
+    text = str(name).lower()
+    for sep in (" ", "-", ".", "/", "&"):
+        text = text.replace(sep, "_")
+    return {token for token in text.split("_") if token}
+
+
+def suggest_excluded_columns(df, columns):
+    """建議預設排除的欄位（ID 與時間）。回傳 (欄位清單, {欄位: 原因})。
+
+    規則：欄名含 ID 類詞（如 id、iso3_code、編號）；日期時間欄位；
+    非數值欄位且唯一值比例 ≥ 95%（樣本數 ≥ 30，疑似 ID）。預設只是建議，使用者可以改。
+    """
+    suggestions, reasons = [], {}
+    for col in columns:
+        series = df[col]
+        if _name_tokens(col) & ID_NAME_TOKENS or str(col).lower().endswith(("_id", "_code")):
+            reasons[col] = "欄名像 ID"
+        elif is_datetime_like(series):
+            reasons[col] = "日期時間欄位"
+        elif not pd.api.types.is_numeric_dtype(series):
+            non_null = series.dropna()
+            if len(non_null) >= 30 and non_null.nunique() / len(non_null) >= 0.95:
+                reasons[col] = "唯一值幾乎等於列數（疑似 ID）"
+        if col in reasons:
+            suggestions.append(col)
+    return suggestions, reasons
+
+
+def text_columns_to_review(df, columns, limit=20):
+    """非數值、非日期的欄位中，唯一值超過 limit 者，回傳 [(欄位, 唯一值數)]，提醒使用者確認。"""
+    review = []
+    for col in columns:
+        series = df[col]
+        if pd.api.types.is_numeric_dtype(series) or is_datetime_like(series):
+            continue
+        count = int(series.nunique(dropna=True))
+        if count > limit:
+            review.append((col, count))
+    return review
+
+
+def ask_multi_choice_default(prompt, options, default, reasons=None):
+    """多選，預設已勾選 default；Enter 採用預設，輸入編號會取代預設，輸入 0 表示都不排除。"""
+    if not options:
+        return []
+    default = [item for item in default if item in options]
+    reasons = reasons or {}
+    print(prompt)
+    for index, option in enumerate(options, start=1):
+        mark = f"  ← 預設排除（{reasons[option]}）" if option in default else ""
+        print(f"  {index}. {option}{mark}")
+    while True:
+        raw = input(f"請輸入編號（多個用逗號分隔）；直接 Enter 採用預設 {len(default)} 個，輸入 0 表示都不排除：").strip()
+        if raw == "":
+            return list(default)
+        if raw == "0":
+            return []
+        try:
+            indexes = [int(x) for x in raw.replace("，", ",").split(",") if x.strip()]
+        except ValueError:
+            indexes = []
+        if indexes and all(1 <= i <= len(options) for i in indexes):
+            return [options[i - 1] for i in dict.fromkeys(indexes)]
+        print("請輸入有效的編號。")
+
+
 def ask_positive_number(prompt, default, cast=float):
     """輸入大於 0 的數字；Enter 採用預設值。"""
     while True:

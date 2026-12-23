@@ -2,3 +2,5 @@
 -r requirements.txt
 xgboost==3.4.1
 lightgbm==4.7.0
+# CatBoost（Part 4 分類）：2026-12-05 於 PyPI 確認最新版為 1.2.10。
+catboost==1.2.10

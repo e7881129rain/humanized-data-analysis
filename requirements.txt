@@ -31,7 +31,7 @@ protobuf==7.36.2
 pyarrow==26.0.1
 pydeck==0.9.3
 pyparsing==3.3.3
-python-dateutil==4.0.0
+python-dateutil==2.9.0.post0
 python-multipart==0.0.34
 referencing==0.37.0
 requests==2.34.2

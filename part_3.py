@@ -35,6 +35,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+from common import suggest_excluded_columns, text_columns_to_review, ask_multi_choice_default
 
 from common import (
     load_state, save_state, record_step, step_gate, choose_input, dataset_stem,
@@ -79,6 +80,7 @@ from sklearn.metrics import (
     silhouette_score, adjusted_rand_score, normalized_mutual_info_score,
 )
 from sklearn.base import clone
+from model_preprocessing import build_preprocessor as shared_build_preprocessor
 from sklearn.metrics import confusion_matrix
 from sklearn.neural_network import MLPRegressor, MLPClassifier
 
@@ -404,6 +406,8 @@ def read_part_b_choices(folder, report):
 
 
 MODEL_CONFIG_FILENAME = "model_config_part3.json"   # Part 3 的模型參數設定檔（分類與迴歸）
+# False：一律使用預設參數，不讀取設定檔（目前預設）；之後做模型優化時改為 True 即會套用設定檔。
+USE_MODEL_CONFIG = False
 _CONFIG_DIR = Path(__file__).resolve().parent
 
 
@@ -533,7 +537,13 @@ def interactive_setup(df, preset=None, part_b_choices=None):
         print(f"ID 欄位沿用共用設定：{', '.join(id_cols) or '無'}；"
               f"Leakage 欄位沿用共用設定：{', '.join(leakage_cols) or '無'}")
     else:
-        id_cols = ask_multi_choice("請選擇 ID 欄位（可多選，不作為特徵）：", feature_pool)
+        suggested_ids, id_reasons = suggest_excluded_columns(df, feature_pool)
+        for col, count in text_columns_to_review(
+                df, [c for c in feature_pool if c not in suggested_ids]):
+            print(f"提醒：字串欄位「{col}」有 {count:,} 種值，若為 ID 或不需要，請排除（否則會產生大量類別欄位）。")
+        id_cols = ask_multi_choice_default(
+            "請選擇 ID 欄位（不作為特徵）。系統已先預設排除以下欄位，可自行修改：",
+            feature_pool, suggested_ids, id_reasons)
         remaining = [c for c in feature_pool if c not in id_cols]
         leakage_cols = ask_multi_choice("請選擇疑似 Leakage 欄位（可多選，不作為特徵）：", remaining)
 
@@ -608,19 +618,9 @@ def build_feature_frame(df, setup, report=None):
 
 
 def build_preprocessor(numeric_cols, cat_cols, scale_numeric):
-    num_steps = [("imputer", SimpleImputer(strategy="median"))]
-    if scale_numeric:
-        num_steps.append(("scaler", StandardScaler()))
-    cat_steps = [
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-    ]
-    transformers = []
-    if numeric_cols:
-        transformers.append(("num", Pipeline(num_steps), numeric_cols))
-    if cat_cols:
-        transformers.append(("cat", Pipeline(cat_steps), cat_cols))
-    return ColumnTransformer(transformers, remainder="drop")
+    """Part 3 前處理：與 Part 4 共用 model_preprocessing 的規則（類別值轉字串、補值、One-Hot），輸出稠密矩陣。"""
+    return shared_build_preprocessor(numeric_cols, cat_cols,
+                                     scale_numeric=scale_numeric, dense_output=True)
 
 
 def suggest_kmeans(X, numeric_cols, cat_cols, output_dir, report):
@@ -1411,7 +1411,10 @@ def main():
             report.write("沒有可執行的模型，程式結束。")
             return
 
-        apply_model_config(setup["task_type"], report)
+        if USE_MODEL_CONFIG:
+            apply_model_config(setup["task_type"], report)
+        else:
+            report.write("本次使用預設參數（未套用 model_config_part3.json）。")
 
         if setup["task_type"] == "clustering":
             df_all = train_df if test_df is None else pd.concat([train_df, test_df], ignore_index=True)

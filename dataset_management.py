@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -179,6 +180,7 @@ def delete_saved_dataset(record):
     mark_cleaned_dataset_deleted(manifest.parent.parent.parent, manifest.parent.name)
     source.unlink()
     manifest.unlink(missing_ok=True)
+    (source.parent / "cleaning_history.json").unlink(missing_ok=True)
     try:
         source.parent.rmdir()
     except OSError:
@@ -306,6 +308,171 @@ def compare_saved_dataframes(left, right, key_columns):
     }
 
 
+def _cleaning_output_dir(record):
+    if record.get("kind") == "cleaned_legacy":
+        return Path(record["path"]).parent
+    if record.get("kind") == "cleaned":
+        manifest = Path(record.get("manifest", ""))
+        workspace_dir = manifest.parent.parent.parent
+        return workspace_dir / manifest.parent.name
+    return None
+
+
+LEGACY_FOOTER_RE = re.compile(r"列數：([\d,]+)\s*→\s*([\d,]+)；欄數：(\d+)\s*→\s*(\d+)")
+
+
+def _to_int(text):
+    try:
+        return int(str(text).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_legacy_cleaning_log(text):
+    """把舊版 cleaning_log.txt 解析成與 cleaning_history.json 相近的結構。
+
+    解析不到任何步驟也找不到列數欄數時回傳 None，呼叫端應改顯示原文。
+    """
+    actions, type_rows = [], []
+    section = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("【"):
+            if "清理紀錄" in stripped:
+                section = "actions"
+            elif "前後摘要" in stripped:
+                section = "types"
+            else:
+                section = None
+            continue
+        if section is None or not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if all(cell and set(cell) <= set(":-") for cell in cells):
+            continue  # Markdown 表格的分隔列
+        if section == "actions" and len(cells) == 7 and cells[0] != "#":
+            actions.append({
+                "step": cells[1],
+                "column": None if cells[2] in ("", "-") else cells[2],
+                "detail": cells[3],
+                "rows_affected": _to_int(cells[4]) or 0,
+                "before": cells[5],
+                "after": cells[6],
+            })
+        elif section == "types" and len(cells) == 6 and cells[0] != "欄位":
+            type_rows.append({
+                "欄位": cells[0], "清理前型態": cells[1], "清理後型態": cells[2],
+                "清理前缺失": cells[3], "清理後缺失": cells[4], "狀態": cells[5],
+            })
+    footer = LEGACY_FOOTER_RE.search(text)
+    if not actions and not footer:
+        return None
+    history = {"actions": actions, "legacy_types": type_rows}
+    if footer:
+        history.update(
+            before_rows=_to_int(footer.group(1)), after_rows=_to_int(footer.group(2)),
+            before_columns=_to_int(footer.group(3)), after_columns=_to_int(footer.group(4)),
+        )
+    return history
+
+
+def _load_cleaning_history(record):
+    """回傳 (history, 原始報告文字)。新版優先讀 JSON；舊版讀 cleaning_log.txt 並嘗試解析。"""
+    output_dir = _cleaning_output_dir(record)
+    saved_copy = (Path(record["path"]).parent / "cleaning_history.json"
+                  if record.get("kind") == "cleaned" else None)
+    history_path = (saved_copy if saved_copy and saved_copy.is_file()
+                    else output_dir / "cleaning_history.json" if output_dir else None)
+    if history_path and history_path.is_file():
+        try:
+            history = json.loads(history_path.read_text(encoding="utf-8"))
+            if history:
+                return history, None
+        except (OSError, ValueError, TypeError):
+            pass
+    legacy_log_path = output_dir / "cleaning_log.txt" if output_dir else None
+    if legacy_log_path and legacy_log_path.is_file():
+        text = legacy_log_path.read_text(encoding="utf-8", errors="replace")
+        return parse_legacy_cleaning_log(text), text
+    return None, None
+
+
+def _render_history_details(history, record_index):
+    metric_cols = st.columns(4)
+    before_rows, after_rows = history.get("before_rows"), history.get("after_rows")
+    before_cols, after_cols = history.get("before_columns"), history.get("after_columns")
+    actions = history.get("actions") or []
+    affected = sum(int(item.get("rows_affected", 0) or 0) for item in actions)
+    metric_cols[0].metric("資料列", f"{_fmt_count(before_rows)} → {_fmt_count(after_rows)}")
+    metric_cols[1].metric("欄位", f"{_fmt_count(before_cols)} → {_fmt_count(after_cols)}")
+    metric_cols[2].metric("清洗動作", len(actions))
+    metric_cols[3].metric("各步驟影響筆數合計", f"{affected:,}")
+
+    if actions:
+        st.dataframe(pd.DataFrame([{
+            "欄位": item.get("column") or "全資料",
+            "清洗動作": item.get("detail", item.get("step", "")),
+            "影響筆數": int(item.get("rows_affected", 0) or 0),
+        } for item in actions]), use_container_width=True, hide_index=True)
+        examples = [item for item in actions
+                    if item.get("before", "-") != "-" or item.get("after", "-") != "-"]
+        if examples:
+            with st.expander("查看清洗前後範例"):
+                st.dataframe(pd.DataFrame([{
+                    "欄位": item.get("column") or "全資料",
+                    "清洗動作": item.get("detail", item.get("step", "")),
+                    "清洗前範例": item.get("before", "-"),
+                    "清洗後範例": item.get("after", "-"),
+                } for item in examples]), use_container_width=True, hide_index=True)
+    else:
+        st.info("此流程沒有套用清洗動作。")
+
+    if history.get("legacy_types"):
+        with st.expander("查看清理前後型態與缺失摘要"):
+            st.dataframe(pd.DataFrame(history["legacy_types"]),
+                         use_container_width=True, hide_index=True)
+
+
+def _fmt_count(value):
+    return f"{int(value):,}" if value is not None else "?"
+
+
+def render_cleaning_history(records):
+    """在資料比較頁下方全寬呈現所選資料的清洗履歷；每筆資料一個可收合區塊。"""
+    st.subheader("清洗履歷")
+    cleaned_records = [record for record in records
+                       if record.get("kind") in {"cleaned", "cleaned_legacy"}]
+    if not cleaned_records:
+        st.info("所選資料沒有 Part_a 清洗履歷。")
+        return
+    for index, record in enumerate(cleaned_records):
+        history, legacy_text = _load_cleaning_history(record)
+        name = record.get("name", Path(record["path"]).name)
+        if history and history.get("before_rows") is not None:
+            summary = (f"資料列 {_fmt_count(history.get('before_rows'))}→"
+                       f"{_fmt_count(history.get('after_rows'))}")
+        else:
+            summary = "資料列資訊未記錄"
+        action_count = len(history.get("actions") or []) if history else 0
+        with st.expander(f"{name}｜{summary}｜清洗動作 {action_count} 項"):
+            st.caption(f"來源：{record.get('source_name') or '來源檔名未記錄'}")
+            if history:
+                if record.get("kind") == "cleaned_legacy" or history.get("legacy_types"):
+                    st.caption("舊版清洗紀錄，已由原始報告解析；解析不完整時請看下方原文。")
+                _render_history_details(history, index)
+            elif legacy_text is None:
+                st.info("找不到這份資料對應的清洗紀錄檔。")
+            else:
+                st.info("無法解析為結構化表格，以下顯示原始報告文字。")
+            if legacy_text is not None:
+                st.download_button(
+                    "下載清洗報告（原文 .txt）", data=legacy_text.encode("utf-8"),
+                    file_name=f"{Path(record['path']).stem}_cleaning_log.txt",
+                    mime="text/plain", key=f"clean_dl_{index}_{name}")
+                with st.expander("查看原始報告文字"):
+                    st.code(legacy_text, language=None, wrap_lines=True)
+
+
 def render_saved_dataset_manager():
     saved_datasets = discover_saved_datasets()
     data_manage_tab, data_compare_tab = st.tabs(["已保存資料", "兩份資料差異比對"])
@@ -430,42 +597,45 @@ def render_saved_dataset_manager():
             if result.get("error"):
                 st.error(result["error"])
                 return
-            st.caption(f"比對方式：{result['method']}")
-            st.write({
-                "資料 A 列數": len(left), "資料 B 列數": len(right),
-                "資料 A 欄數": len(left.columns), "資料 B 欄數": len(right.columns),
-                "A 有、B 沒有的資料列": result["left_only_count"],
-                "B 有、A 沒有的資料列": result["right_only_count"],
-                "值不同的儲存格": result.get("changed_cell_count",
-                                            len(result["changed_cells"])),
-            })
-            schema = result["schema"]
-            schema_a, schema_b = st.columns(2)
-            with schema_a:
-                st.write("**A 獨有欄位**", schema["左側獨有欄位"] or "無")
-                st.write("**B 獨有欄位**", schema["右側獨有欄位"] or "無")
-            with schema_b:
-                st.write("**共同欄位數**", len(schema["共同欄位"]))
-                if schema["欄位型別不同"]:
-                    st.write("**型別不同的欄位**")
-                    st.dataframe(pd.DataFrame(schema["欄位型別不同"]),
-                                 use_container_width=True, hide_index=True)
-            if not key_columns:
-                st.info("未選比對鍵時，整列比對會忽略列順序；值變更會呈現為一列移除及一列新增。")
-            for title, frame in (
-                ("值不同的欄位與儲存格", result["changed_cells"]),
-                ("只出現在資料 A 的資料列", result["removed_rows"]),
-                ("只出現在資料 B 的資料列", result["added_rows"]),
-            ):
-                if not frame.empty:
-                    with st.expander(f"{title}（{len(frame):,}）"):
-                        st.dataframe(frame.head(500), use_container_width=True, hide_index=True)
-                        detail_total = (result.get("changed_cell_count", len(frame))
-                                        if title == "值不同的欄位與儲存格" else len(frame))
-                        if detail_total > 500:
-                            st.caption(f"畫面最多顯示前 500 筆；完整差異共 {detail_total:,} 筆。")
-                        elif (title == "值不同的欄位與儲存格"
-                              and detail_total > len(frame)):
-                            st.caption(f"完整差異共 {detail_total:,} 筆；僅保留前 {len(frame):,} 筆明細。")
+            results_col = st.container()
+            with results_col:
+                st.caption(f"比對方式：{result['method']}")
+                st.write({
+                    "資料 A 列數": len(left), "資料 B 列數": len(right),
+                    "資料 A 欄數": len(left.columns), "資料 B 欄數": len(right.columns),
+                    "A 有、B 沒有的資料列": result["left_only_count"],
+                    "B 有、A 沒有的資料列": result["right_only_count"],
+                    "值不同的儲存格": result.get("changed_cell_count",
+                                                len(result["changed_cells"])),
+                })
+                schema = result["schema"]
+                schema_a, schema_b = st.columns(2)
+                with schema_a:
+                    st.write("**A 獨有欄位**", schema["左側獨有欄位"] or "無")
+                    st.write("**B 獨有欄位**", schema["右側獨有欄位"] or "無")
+                with schema_b:
+                    st.write("**共同欄位數**", len(schema["共同欄位"]))
+                    if schema["欄位型別不同"]:
+                        st.write("**型別不同的欄位**")
+                        st.dataframe(pd.DataFrame(schema["欄位型別不同"]),
+                                     use_container_width=True, hide_index=True)
+                if not key_columns:
+                    st.info("未選比對鍵時，整列比對會忽略列順序；值變更會呈現為一列移除及一列新增。")
+                for title, frame in (
+                    ("值不同的欄位與儲存格", result["changed_cells"]),
+                    ("只出現在資料 A 的資料列", result["removed_rows"]),
+                    ("只出現在資料 B 的資料列", result["added_rows"]),
+                ):
+                    if not frame.empty:
+                        with st.expander(f"{title}（{len(frame):,}）"):
+                            st.dataframe(frame.head(500), use_container_width=True, hide_index=True)
+                            detail_total = (result.get("changed_cell_count", len(frame))
+                                            if title == "值不同的欄位與儲存格" else len(frame))
+                            if detail_total > 500:
+                                st.caption(f"畫面最多顯示前 500 筆；完整差異共 {detail_total:,} 筆。")
+                            elif (title == "值不同的欄位與儲存格"
+                                  and detail_total > len(frame)):
+                                st.caption(f"完整差異共 {detail_total:,} 筆；僅保留前 {len(frame):,} 筆明細。")
+            render_cleaning_history([left_record, right_record])
         except (OSError, ValueError, TypeError, pd.errors.ParserError) as error:
             st.error(f"讀取資料或比對失敗：{error}")

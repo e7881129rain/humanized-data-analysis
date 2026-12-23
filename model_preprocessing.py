@@ -1,4 +1,4 @@
-"""Part 4 共用特徵前處理：訓練 fold 內補值、類別 one-hot 與未知類別處理。"""
+"""共用特徵前處理：Part 3 與 Part 4 使用同一套規則（補值、類別值轉字串、One-Hot）。"""
 
 import numpy as np
 import pandas as pd
@@ -6,11 +6,18 @@ import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 from sklearn.base import BaseEstimator, TransformerMixin
 
 
 MAX_DENSE_BYTES = 512 * 1024 * 1024
+
+# 這些模型不接受稀疏輸入（或未驗證其支援），需轉為稠密矩陣。
+# CatBoost 是否支援 scipy 稀疏矩陣未能驗證，因此保守地一律轉為稠密。
+DENSE_REQUIRED_MODELS = {
+    "GaussianNB", "GradientBoostingClassifier", "GradientBoostingRegressor",
+    "CatBoostClassifier",
+}
 
 
 def _as_strings(values):
@@ -25,7 +32,7 @@ def _normalize_categories(values):
 
 
 class SparseToDense(BaseEstimator, TransformerMixin):
-    """供不支援 sparse input 的少數模型使用，並在轉換前限制記憶體用量。"""
+    """供不支援 sparse input 的模型使用，並在轉換前限制記憶體用量。"""
 
     def fit(self, values, y=None):
         return self
@@ -42,27 +49,41 @@ class SparseToDense(BaseEstimator, TransformerMixin):
         return values.toarray()
 
 
-def build_feature_pipeline(model, numeric_columns, categorical_columns):
-    """建立包含訓練內補值與 One-Hot 的模型 Pipeline。"""
+def build_preprocessor(numeric_columns, categorical_columns, scale_numeric=False, dense_output=False):
+    """建立特徵前處理 ColumnTransformer。
+
+    scale_numeric：數值欄位是否做 StandardScaler。Part 4 的資料已由 Part_b 縮放，預設不再縮放；
+                   Part 3 依各模型設定決定。
+    dense_output：True 時輸出稠密矩陣（One-Hot 不稀疏、sparse_threshold=0）。
+    """
     transformers = []
     if numeric_columns:
-        transformers.append((
-            "numeric",
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            list(numeric_columns),
-        ))
+        if scale_numeric:
+            numeric_pipeline = Pipeline([
+                ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+                ("scaler", StandardScaler()),
+            ])
+        else:
+            numeric_pipeline = SimpleImputer(strategy="median", keep_empty_features=True)
+        transformers.append(("numeric", numeric_pipeline, list(numeric_columns)))
     if categorical_columns:
         category_pipeline = Pipeline([
             ("normalize", FunctionTransformer(_normalize_categories, feature_names_out="one-to-one")),
             ("imputer", SimpleImputer(strategy="most_frequent", keep_empty_features=True)),
             ("as_string", FunctionTransformer(_as_strings, feature_names_out="one-to-one")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=True)),
+            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=not dense_output)),
         ])
         transformers.append(("categorical", category_pipeline, list(categorical_columns)))
+    return ColumnTransformer(
+        transformers, remainder="drop",
+        sparse_threshold=0.0 if dense_output else 1.0,
+    )
 
-    preprocessor = ColumnTransformer(transformers, remainder="drop", sparse_threshold=1.0)
-    steps = [("preprocess", preprocessor)]
-    if model.__class__.__name__ in {"GaussianNB", "GradientBoostingClassifier", "GradientBoostingRegressor"}:
+
+def build_feature_pipeline(model, numeric_columns, categorical_columns):
+    """Part 4 用：前處理＋（必要時轉稠密）＋模型。"""
+    steps = [("preprocess", build_preprocessor(numeric_columns, categorical_columns))]
+    if model.__class__.__name__ in DENSE_REQUIRED_MODELS:
         steps.append(("dense", SparseToDense()))
     steps.append(("model", model))
     return Pipeline(steps)

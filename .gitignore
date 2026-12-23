@@ -26,3 +26,7 @@ Thumbs.db
 
 # Archived historical code; retained locally, not part of the current repository
 舊程式/
+
+.DS_Store
+__pycache__/
+outputs/

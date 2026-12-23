@@ -84,3 +84,40 @@ PARAM_SCHEMA_REGRESSION = {
          "label": "每輪抽樣比例（<1 可降低過擬合）"},
     ],
 }
+
+
+# ---- 補充：XGBoost／LightGBM（需安裝套件才會執行；預設值與 part_4_regression.make_catalog() 一致）----
+PARAM_SCHEMA_REGRESSION.update({
+    "XGBoost": [
+        {"name": "n_estimators", "kind": "int", "min": 50, "max": 1000, "default": 100,
+         "label": "提升輪數（樹的數量）"},
+        {"name": "learning_rate", "kind": "float", "min": 0.01, "max": 0.5, "default": 0.3,
+         "label": "學習率（越小越需要更多輪數）"},
+        {"name": "max_depth", "kind": "int", "min": 1, "max": 12, "default": 6,
+         "label": "每棵樹的最大深度"},
+        {"name": "min_child_weight", "kind": "int", "min": 1, "max": 20, "default": 1,
+         "label": "子節點最小權重總和（越大越保守）"},
+        {"name": "subsample", "kind": "float", "min": 0.5, "max": 1.0, "default": 1.0,
+         "label": "每輪抽樣比例（<1 可降低過擬合）"},
+        {"name": "colsample_bytree", "kind": "float", "min": 0.5, "max": 1.0, "default": 1.0,
+         "label": "每棵樹抽樣的特徵比例"},
+        {"name": "reg_alpha", "kind": "float", "min": 0.0, "max": 10.0, "default": 0.0,
+         "label": "L1 正則化強度"},
+        {"name": "reg_lambda", "kind": "float", "min": 0.0, "max": 10.0, "default": 1.0,
+         "label": "L2 正則化強度"},
+    ],
+    "LightGBM": [
+        {"name": "n_estimators", "kind": "int", "min": 50, "max": 1000, "default": 300,
+         "label": "提升輪數（樹的數量）"},
+        {"name": "learning_rate", "kind": "float", "min": 0.01, "max": 0.5, "default": 0.1,
+         "label": "學習率（越小越需要更多輪數）"},
+        {"name": "num_leaves", "kind": "int", "min": 4, "max": 256, "default": 30,
+         "label": "葉節點數量（越大越複雜，易過擬合）"},
+        {"name": "min_child_samples", "kind": "int", "min": 5, "max": 500, "default": 200,
+         "label": "葉節點最少樣本數（越大越保守）"},
+        {"name": "subsample", "kind": "float", "min": 0.5, "max": 1.0, "default": 1.0,
+         "label": "每輪抽樣比例（<1 可降低過擬合）"},
+        {"name": "colsample_bytree", "kind": "float", "min": 0.5, "max": 1.0, "default": 1.0,
+         "label": "每棵樹抽樣的特徵比例"},
+    ],
+})

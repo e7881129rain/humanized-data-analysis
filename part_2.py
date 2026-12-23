@@ -141,6 +141,12 @@ MODEL_CATALOG = {
         "interpretability": 2,
         "notes": "類別需先編碼；不平衡時可調整 class_weight",
     },
+    "CatBoost（分類）": {
+        "tasks": ["classification"],
+        "typicality": 4,
+        "interpretability": 2,
+        "notes": "類別需先編碼；可用 auto_class_weights 處理不平衡；需另行安裝 catboost",
+    },
 
     # ---- 分群（無 Target）----
     "K-Means": {
@@ -506,7 +512,7 @@ def score_model(model_name, info, conditions):
                 hits.append((f"樣本數 {n_rows:,} < {SMALL_SAMPLE_THRESHOLD}，機率估計簡單且穩定", 1))
             hits.append(("假設特徵獨立，實際資料未必成立，應與其他模型比較", -1))
 
-        elif model_name in ("隨機森林（分類）", "XGBoost（分類）", "LightGBM（分類）"):
+        elif model_name in ("隨機森林（分類）", "XGBoost（分類）", "LightGBM（分類）", "CatBoost（分類）"):
             hits.append(("樹模型可處理非線性關係，適合表格資料", 2))
             if conditions["imbalanced"]:
                 hits.append((f"不平衡比例 {conditions['imbalance_ratio']:.2f} >= {IMBALANCE_RATIO_LIMIT}，樹模型可搭配權重處理", 1))
